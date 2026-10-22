@@ -51,6 +51,7 @@ EXPERIMENTS = {
         ("abl_no_views", SELECTED, [SMALL, "model.views=[text]"], "Bỏ chuyên mục và entity"),
         ("abl_title_only", SELECTED, [SMALL, "model.plm.fields=title", "model.plm.max_len=32"], "Chỉ dùng tiêu đề"),
         ("abl_no_pop", SELECTED, [SMALL, "model.popularity=false"], "Bỏ popularity"),
+        ("abl_no_recency", SELECTED, [SMALL, "model.user.recency=none"], "Bỏ embedding vị trí (sở thích ngắn hạn)"),
         ("abl_no_cl", SELECTED, [SMALL, "train.contrastive.weight=0"], "Bỏ học tương phản"),
         ("abl_frozen_plm", SELECTED, [SMALL, "model.plm.freeze=true"], "PLM đóng băng"),
         ("abl_plm_only", SELECTED, [SMALL, "model.views=[text]", "model.user_encoder=attn", "model.popularity=false",

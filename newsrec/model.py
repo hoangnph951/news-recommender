@@ -145,9 +145,17 @@ class NewsEncoder(nn.Module):
 class UserEncoder(nn.Module):
     """Trả về (vector user [B, D], trọng số trên lịch sử [B, H]) - trọng số dùng để giải thích gợi ý."""
 
-    def __init__(self, kind, dim, cfg):
+    def __init__(self, kind, dim, cfg, max_history=50):
         super().__init__()
         self.kind = kind
+        # Sở thích ngắn hạn (ý tưởng của LSTUR, cách làm của Transformer/SASRec): embedding theo vị trí trong
+        # lịch sử. Lịch sử được pad bên trái nên vị trí cuối luôn là tin đọc gần nhất, vị trí j ứng với
+        # "tin thứ (H - j) tính từ gần nhất" bất kể user đã đọc bao nhiêu tin.
+        self.recency = cfg.get("recency", "none")
+        if self.recency == "position":
+            self.position = nn.Parameter(torch.randn(max_history, dim) * 0.02)
+        elif self.recency != "none":
+            raise ValueError(f"recency không hợp lệ: {self.recency}")
         if kind in ("attn", "cand"):
             self.self_attn = MultiHeadSelfAttention(dim, cfg["num_heads"], cfg["head_dim"])
             self.proj = nn.Identity() if cfg["num_heads"] * cfg["head_dim"] == dim else nn.Linear(cfg["num_heads"] * cfg["head_dim"], dim)
@@ -166,6 +174,12 @@ class UserEncoder(nn.Module):
     @property
     def candidate_aware_kind(self):
         return self.kind in ("cand", "miner")
+
+    def add_position(self, hist, mask):
+        if self.recency != "position":
+            return hist
+        pos = self.position[-hist.shape[1]:].to(hist.dtype)
+        return hist + pos.unsqueeze(0) * mask.unsqueeze(-1).to(hist.dtype)
 
     def contextualize(self, hist, mask):
         if self.kind == "mean":
@@ -190,6 +204,7 @@ class UserEncoder(nn.Module):
     def forward(self, hist, mask):
         mask = mask.clone()
         mask[:, -1] = True  # user không có lịch sử: dùng vector của tin padding (học được)
+        hist = self.add_position(hist, mask)
         if self.kind == "mean":
             w = mask.float() / mask.float().sum(1, keepdim=True)
             return torch.bmm(w.unsqueeze(1), hist).squeeze(1), w
@@ -202,6 +217,7 @@ class UserEncoder(nn.Module):
         """Vector user riêng cho từng ứng viên [B, C, D], trọng số trên lịch sử [B, C, H] và loss phụ (hoặc None)."""
         mask = mask.clone()
         mask[:, -1] = True
+        hist = self.add_position(hist, mask)
         scale = math.sqrt(hist.shape[-1])
         if self.kind == "miner":
             interests, weights = self.interests(hist, mask)                    # [B, K, D], [B, K, H]
@@ -275,7 +291,7 @@ class NewsRecModel(nn.Module):
             raise ValueError(f"text_encoder không hợp lệ: {m['text_encoder']}")
         views = m["views"] if with_text else [v for v in m["views"] if v != "text"]
         self.news_encoder = NewsEncoder(text, data.news, data.entity_emb, dim, views) if with_text else None
-        self.user_encoder = UserEncoder(m["user_encoder"], dim, m["user"])
+        self.user_encoder = UserEncoder(m["user_encoder"], dim, m["user"], m["max_history"])
         self.popularity = Popularity(*data.popularity) if m.get("popularity") else None
         self.gate = nn.Linear(dim + 1, 1) if self.popularity is not None else None
 

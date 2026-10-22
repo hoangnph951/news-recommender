@@ -70,6 +70,7 @@ def test_augment_keeps_valid_history():
     ["model.user_encoder=attn"],
     ["model.user_encoder=cand"],
     ["model.plm.cache_device=mmap"],
+    ["model.user.recency=none"],
     ["model.user_encoder=mean", "model.popularity=false"],
     ["train.loss=listwise"],
     ["model.text_encoder=glove", "model.views=[text]"],
@@ -178,3 +179,18 @@ def test_select_writes_best_configuration(tmp_path, monkeypatch, tiny_sets, data
     cfg = load_config(tmp_path / "configs" / "selected.yaml")
     assert cfg["model"]["plm"]["name"] == "bert-base-uncased"
     assert cfg["data"]["dir"] == "data/processed/mind_large"  # không mang data.dir của MIND-small sang
+
+
+def test_position_embedding_marks_most_recent_click(cfg, data):
+    """Với lịch sử pad trái, tin mới nhất luôn nhận embedding của vị trí cuối, bất kể độ dài lịch sử."""
+    model = build_model(cfg, data)
+    enc = model.user_encoder
+    assert enc.recency == "position"
+    H, D = cfg["model"]["max_history"], cfg["model"]["news_dim"]
+    hist = torch.zeros(2, H, D)
+    ids = torch.zeros(2, H, dtype=torch.long)
+    ids[0, -2:] = torch.tensor([3, 4])     # user đọc 2 tin
+    ids[1, -5:] = torch.tensor([1, 2, 5, 6, 7])  # user đọc 5 tin
+    out = enc.add_position(hist, ids != 0)
+    assert torch.allclose(out[0, -1], enc.position[-1]) and torch.allclose(out[1, -1], enc.position[-1])
+    assert torch.all(out[0, :-2] == 0)  # vị trí padding không nhận embedding
