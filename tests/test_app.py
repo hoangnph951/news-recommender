@@ -47,7 +47,6 @@ def test_app_without_model(client_factory, tmp_path):
 
 def test_app_with_trained_model(client_factory, cfg, tmp_path):
     cfg["train"]["epochs"] = 2
-    cfg["model"]["user_encoder"] = "cand"
     run = tmp_path / "runs" / "full_seed42"
     train(cfg, run)
     client = client_factory(run)

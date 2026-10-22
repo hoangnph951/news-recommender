@@ -1,6 +1,6 @@
 # Cấu hình đầy đủ của mô hình đề xuất. Các file khác kế thừa file này và chỉ ghi đè phần khác biệt.
 name: full
-method: "Đề xuất: PLM multi-view + popularity + CL"
+method: "Đề xuất: PLM-768 multi-view + MINER + popularity + CL"
 
 data:
   dir: data/processed/mind_large
@@ -10,12 +10,12 @@ model:
   text_encoder: plm                 # plm | glove
   views: [text, category, subcategory, entity]
   plm:
-    name: sentence-transformers/all-MiniLM-L12-v2
+    name: BAAI/bge-base-en-v1.5      # PLM 768 chiều kiểu BERT; bước chọn trên MIND-small so với bert-base, roberta-base
     fields: title_abstract          # title | title_abstract
     max_len: 48
     finetune_layers: 2              # số tầng trên cùng chạy lại khi huấn luyện (phần dưới được cache)
     freeze: false                   # true = không cập nhật các tầng đó (PLM đóng băng hoàn toàn)
-    cache_device: cpu               # cuda nếu GPU đủ bộ nhớ (nhanh hơn)
+    cache_device: cpu               # cpu (nạp vào RAM) | mmap (đọc từ đĩa) | cuda (cần đủ VRAM)
     dropout: 0.1
     attn_hidden: 200
   glove:
@@ -23,11 +23,13 @@ model:
     head_dim: 16
     dropout: 0.2
     attn_hidden: 200
-  user_encoder: attn                # attn (NRMS) | mean | cand (candidate-aware)
+  user_encoder: miner               # miner (đa sở thích) | attn (NRMS) | mean | cand (candidate-aware)
   user:
     num_heads: 16
     head_dim: 16
     attn_hidden: 200
+    interests: 32                   # số vector sở thích của MINER
+    reg_weight: 0.1                 # trọng số loss giữ các vector sở thích khác nhau
   popularity: true
   max_history: 50
 

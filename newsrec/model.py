@@ -154,13 +154,38 @@ class UserEncoder(nn.Module):
             self.attn = AdditiveAttention(dim, cfg.get("attn_hidden", 200))
         if kind == "cand":
             self.cand_proj = nn.Linear(dim, dim, bias=False)
-        if kind not in ("attn", "mean", "cand"):
+        if kind == "miner":
+            # MINER (Li et al. 2022): K vector sở thích học bằng poly attention, gộp theo từng ứng viên
+            hidden = cfg.get("attn_hidden", 200)
+            self.poly_proj = nn.Linear(dim, hidden)
+            self.codes = nn.Parameter(torch.randn(cfg.get("interests", 32), hidden) * 0.02)
+            self.target_proj = nn.Linear(dim, dim, bias=False)
+        if kind not in ("attn", "mean", "cand", "miner"):
             raise ValueError(f"user_encoder không hợp lệ: {kind}")
+
+    @property
+    def candidate_aware_kind(self):
+        return self.kind in ("cand", "miner")
 
     def contextualize(self, hist, mask):
         if self.kind == "mean":
             return hist
         return self.proj(self.self_attn(hist, mask))
+
+    def interests(self, hist, mask):
+        """MINER: K vector sở thích [B, K, D] và trọng số của chúng trên lịch sử [B, K, H]."""
+        scores = torch.einsum("kd,bhd->bkh", self.codes.to(hist.dtype), torch.tanh(self.poly_proj(hist)))
+        scores = scores.masked_fill(~mask[:, None, :], NEG)
+        weights = torch.softmax(scores.float(), dim=-1).to(hist.dtype)
+        return torch.bmm(weights, hist), weights
+
+    @staticmethod
+    def disagreement(interests):
+        """Phạt các vector sở thích giống nhau (trung bình cosine giữa các cặp khác nhau)."""
+        u = F.normalize(interests.float(), dim=-1)
+        sim = u @ u.transpose(1, 2)
+        k = sim.shape[-1]
+        return (sim.sum((1, 2)) - sim.diagonal(dim1=1, dim2=2).sum(-1)).mean() / (k * (k - 1))
 
     def forward(self, hist, mask):
         mask = mask.clone()
@@ -168,17 +193,26 @@ class UserEncoder(nn.Module):
         if self.kind == "mean":
             w = mask.float() / mask.float().sum(1, keepdim=True)
             return torch.bmm(w.unsqueeze(1), hist).squeeze(1), w
+        if self.kind == "miner":
+            interests, weights = self.interests(hist, mask)
+            return interests.mean(1), weights.mean(1)
         return self.attn(self.contextualize(hist, mask), mask)
 
     def candidate_aware(self, hist, mask, cands):
-        """Vector user riêng cho từng ứng viên: attention trên lịch sử theo độ liên quan với ứng viên."""
+        """Vector user riêng cho từng ứng viên [B, C, D], trọng số trên lịch sử [B, C, H] và loss phụ (hoặc None)."""
         mask = mask.clone()
         mask[:, -1] = True
+        scale = math.sqrt(hist.shape[-1])
+        if self.kind == "miner":
+            interests, weights = self.interests(hist, mask)                    # [B, K, D], [B, K, H]
+            beta = torch.softmax((torch.einsum("bcd,bkd->bck", self.target_proj(cands), interests) / scale).float(), -1)
+            beta = beta.to(hist.dtype)                                          # [B, C, K]
+            return torch.bmm(beta, interests), torch.bmm(beta, weights), self.disagreement(interests)
         ctx = self.contextualize(hist, mask)                                   # [B, H, D]
-        scores = torch.einsum("bcd,bhd->bch", self.cand_proj(cands), ctx) / math.sqrt(ctx.shape[-1])
+        scores = torch.einsum("bcd,bhd->bch", self.cand_proj(cands), ctx) / scale
         scores = scores.masked_fill(~mask[:, None, :], NEG)
         w = torch.softmax(scores.float(), dim=-1).to(ctx.dtype)                 # [B, C, H]
-        return torch.bmm(w, ctx), w
+        return torch.bmm(w, ctx), w, None
 
 
 # ----------------------------------------------------------------------------- popularity
@@ -255,9 +289,12 @@ class NewsRecModel(nn.Module):
     def score_vectors(self, hist_vecs, hist_ids, cand_vecs, cand_ids, time, return_weights=False):
         hist_mask = hist_ids != 0
         user, weights = self.user_encoder(hist_vecs, hist_mask)
-        if self.user_encoder.kind == "cand":
-            cand_user, weights = self.user_encoder.candidate_aware(hist_vecs, hist_mask, cand_vecs)
-            content = ((user.unsqueeze(1) + cand_user) * cand_vecs).sum(-1)
+        reg = None
+        if self.user_encoder.candidate_aware_kind:
+            cand_user, weights, reg = self.user_encoder.candidate_aware(hist_vecs, hist_mask, cand_vecs)
+            if self.user_encoder.kind == "cand":
+                cand_user = cand_user + user.unsqueeze(1)
+            content = (cand_user * cand_vecs).sum(-1)
         else:
             content = torch.einsum("bd,bcd->bc", user, cand_vecs)
         scores = content.float()
@@ -266,6 +303,8 @@ class NewsRecModel(nn.Module):
             eta = torch.sigmoid(self.gate(torch.cat([user.float(), torch.log1p(hist_len)], dim=-1)))
             scores = (1 - eta) * scores + eta * self.popularity(cand_ids, time)
         out = {"scores": scores, "user": user}
+        if reg is not None:
+            out["reg"] = reg
         if return_weights:
             out["weights"] = weights
         return out

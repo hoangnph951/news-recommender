@@ -1,56 +1,91 @@
-"""Danh sách thực nghiệm của đồ án và trình chạy tuần tự.
+"""Toàn bộ thực nghiệm của đồ án và trình chạy tuần tự.
 
-Chạy lại cùng một lệnh nhiều lần (ví dụ qua nhiều phiên Kaggle) là an toàn: run đã xong
-(có metrics.json) được bỏ qua, run đang dở (có last.pt) được chạy tiếp.
+Quy trình (mỗi bước một lệnh, chạy lại nhiều lần là an toàn: run đã xong được bỏ qua,
+run đang dở được chạy tiếp):
 
-    python -m newsrec.experiments --list
-    python -m newsrec.experiments main
-    python -m newsrec.experiments ablation --set train.max_train_samples=1000000
+  1. Chọn cấu hình trên MIND-small (rẻ hơn khoảng 10 lần):
+       python -m newsrec.experiments small_plm   && python -m newsrec.experiments select small_plm
+       python -m newsrec.experiments small_user  && python -m newsrec.experiments select small_user
+       python -m newsrec.experiments small_train && python -m newsrec.experiments select small_train
+     Mỗi lần `select` lấy cấu hình có AUC dev cao nhất của nhóm và ghi vào configs/selected.yaml.
+  2. Ablation trên MIND-small với cấu hình đã chọn:  python -m newsrec.experiments small_ablation
+  3. Kết quả chính trên MIND-large, 3 seed:          python -m newsrec.experiments main --seeds 42 43 44
+  4. Ensemble nhiều loại mô hình:                     python -m newsrec.analysis ensemble ...
 """
 import argparse
+import json
+from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 import torch
+import yaml
 
 from newsrec.config import load_config
 from newsrec.train import train
 
-# tên -> (config, các ghi đè, mô tả)
+SMALL = "data.dir=data/processed/mind_small"
+SELECTED = "configs/selected.yaml"  # tạo ra bởi lệnh select; chưa có thì dùng configs/full.yaml
+PLMS = ["BAAI/bge-base-en-v1.5", "bert-base-uncased", "roberta-base"]
+
+# nhóm -> (thư mục run, [(tên, config, ghi đè, mô tả)])
 EXPERIMENTS = {
-    "main": [
+    "small_plm": ("runs_small", [
+        (f"plm_{name.split('/')[-1]}", SELECTED, [SMALL, f"model.plm.name={name}"], f"PLM {name}") for name in PLMS
+    ]),
+    "small_user": ("runs_small", [
+        ("user_miner", SELECTED, [SMALL, "model.user_encoder=miner"], "User encoder MINER (đa sở thích)"),
+        ("user_attn", SELECTED, [SMALL, "model.user_encoder=attn"], "User encoder self-attention (NRMS)"),
+        ("user_cand", SELECTED, [SMALL, "model.user_encoder=cand"], "User encoder candidate-aware"),
+        ("user_mean", SELECTED, [SMALL, "model.user_encoder=mean"], "User encoder trung bình"),
+    ]),
+    "small_train": ("runs_small", [
+        ("train_sampled_top2", SELECTED, [SMALL, "train.loss=sampled", "model.plm.finetune_layers=2"], "Loss 1+4, fine-tune 2 tầng"),
+        ("train_sampled_top4", SELECTED, [SMALL, "train.loss=sampled", "model.plm.finetune_layers=4"], "Loss 1+4, fine-tune 4 tầng"),
+        ("train_listwise_top2", SELECTED, [SMALL, "train.loss=listwise", "train.batch_size=16", "model.plm.finetune_layers=2"],
+         "Loss listwise, fine-tune 2 tầng"),
+    ]),
+    "small_ablation": ("runs_small", [
+        ("abl_reference", SELECTED, [SMALL], "Đầy đủ (cấu hình đã chọn)"),
+        ("abl_nrms_glove", "configs/nrms_glove.yaml", [SMALL], "NRMS (GloVe, tái lập)"),
+        ("abl_no_views", SELECTED, [SMALL, "model.views=[text]"], "Bỏ chuyên mục và entity"),
+        ("abl_title_only", SELECTED, [SMALL, "model.plm.fields=title", "model.plm.max_len=32"], "Chỉ dùng tiêu đề"),
+        ("abl_no_pop", SELECTED, [SMALL, "model.popularity=false"], "Bỏ popularity"),
+        ("abl_no_cl", SELECTED, [SMALL, "train.contrastive.weight=0"], "Bỏ học tương phản"),
+        ("abl_frozen_plm", SELECTED, [SMALL, "model.plm.freeze=true"], "PLM đóng băng"),
+        ("abl_plm_only", SELECTED, [SMALL, "model.views=[text]", "model.user_encoder=attn", "model.popularity=false",
+                                    "train.contrastive.weight=0"], "Chỉ thay GloVe bằng PLM"),
+    ]),
+    "main": ("runs", [
         ("nrms_glove", "configs/nrms_glove.yaml", [], "NRMS (GloVe, tái lập)"),
-        ("full", "configs/full.yaml", [], "Đề xuất đầy đủ"),
-    ],
-    "baselines_extra": [
-        ("naml_glove", "configs/naml_glove.yaml", [], "NAML-style (GloVe)"),
-        ("plm_nrms", "configs/full.yaml",
-         ["model.views=[text]", "model.popularity=false", "train.contrastive.weight=0"], "NRMS với PLM (chỉ đổi news encoder)"),
-    ],
-    "ablation": [  # thường chạy với ít dữ liệu hơn (--set), nên có dòng tham chiếu cùng thiết lập
-        ("abl_reference", "configs/full.yaml", [], "Đầy đủ (cùng thiết lập ablation)"),
-        ("abl_no_views", "configs/full.yaml", ["model.views=[text]"], "Bỏ category/subcategory/entity"),
-        ("abl_title_only", "configs/full.yaml", ["model.plm.fields=title", "model.plm.max_len=32"], "Chỉ dùng tiêu đề"),
-        ("abl_no_pop", "configs/full.yaml", ["model.popularity=false"], "Bỏ popularity"),
-        ("abl_no_cl", "configs/full.yaml", ["train.contrastive.weight=0"], "Bỏ học tương phản"),
-        ("abl_frozen_plm", "configs/full.yaml", ["model.plm.freeze=true"], "PLM đóng băng"),
-        ("abl_user_mean", "configs/full.yaml", ["model.user_encoder=mean"], "User encoder trung bình"),
-        ("abl_user_cand", "configs/full.yaml", ["model.user_encoder=cand"], "User encoder candidate-aware"),
-        ("abl_listwise", "configs/full.yaml", ["train.loss=listwise", "train.batch_size=16"], "Loss listwise"),
-    ],
+        ("full", SELECTED, [], "Đề xuất đầy đủ"),
+    ]),
+    "ensemble_members": ("runs", [  # thành viên khác loại cho ensemble (1 seed là đủ)
+        ("full_attn", SELECTED, ["model.user_encoder=attn"], "Đề xuất, user encoder self-attention"),
+        ("full_roberta", SELECTED, ["model.plm.name=roberta-base"], "Đề xuất, PLM roberta-base"),
+    ]),
 }
 
 
-def run_group(group, seeds, extra_sets, runs_dir, device, only=None):
-    for name, config, sets, desc in EXPERIMENTS[group]:
+def resolve(config):
+    if config == SELECTED and not Path(SELECTED).exists():
+        return "configs/full.yaml"
+    return config
+
+
+def run_group(group, seeds, extra_sets, device, only=None, runs_dir=None):
+    default_dir, items = EXPERIMENTS[group]
+    for name, config, sets, desc in items:
         if only and name not in only:
             continue
         for seed in seeds:
-            run = Path(runs_dir) / f"{name}_seed{seed}"
+            run = Path(runs_dir or default_dir) / f"{name}_seed{seed}"
             if (run / "metrics.json").exists() and not (run / "INCOMPLETE").exists():
                 print(f"[bỏ qua] {run} đã xong")
                 continue
-            cfg = load_config(config, [*sets, f"train.seed={seed}", *extra_sets])
+            cfg = load_config(resolve(config), [*sets, f"train.seed={seed}", *extra_sets])
             cfg["name"], cfg["method"] = name, desc
+            cfg["experiment"] = {"group": group, "sets": sets}
             print(f"\n===== {run} : {desc} =====")
             if train(cfg, run, device, resume=True) is None:
                 print("Dừng do hết thời gian của phiên. Chạy lại lệnh này để tiếp tục.")
@@ -58,24 +93,50 @@ def run_group(group, seeds, extra_sets, runs_dir, device, only=None):
     return True
 
 
+def select(group, runs_dir=None):
+    """Chọn cấu hình có AUC dev trung bình (qua các seed) cao nhất trong nhóm, ghi vào configs/selected.yaml."""
+    default_dir, items = EXPERIMENTS[group]
+    scores = defaultdict(list)
+    for name, _, sets, _ in items:
+        for path in Path(runs_dir or default_dir).glob(f"{name}_seed*/metrics.json"):
+            scores[name].append(json.loads(path.read_text(encoding="utf-8"))["overall"]["AUC"])
+    if not scores:
+        raise SystemExit(f"Chưa có run nào của nhóm {group}")
+    for name in sorted(scores, key=lambda n: -np.mean(scores[n])):
+        print(f"  {name:<24} AUC {100 * np.mean(scores[name]):.2f}  ({len(scores[name])} seed)")
+    best = max(scores, key=lambda n: np.mean(scores[n]))
+    best_sets = [s for n, _, sets, _ in items if n == best for s in sets if s != SMALL]
+
+    current = yaml.safe_load(Path(SELECTED).read_text(encoding="utf-8")) if Path(SELECTED).exists() else {}
+    overrides = [o for o in current.get("overrides", []) if o.split("=")[0] not in {s.split("=")[0] for s in best_sets}]
+    selected = {"base": "full.yaml", "overrides": overrides + best_sets,
+                "selected_from": {**current.get("selected_from", {}), group: best}}
+    Path(SELECTED).write_text("# Tạo tự động bởi `python -m newsrec.experiments select <nhóm>`\n"
+                              + yaml.safe_dump(selected, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    print(f"Chọn {best} -> {SELECTED}: {selected['overrides']}")
+    return best
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("group", nargs="?", choices=list(EXPERIMENTS))
+    parser.add_argument("group", nargs="?", help="tên nhóm thực nghiệm, hoặc 'select'")
+    parser.add_argument("select_group", nargs="?", help="với 'select': nhóm cần chọn cấu hình")
     parser.add_argument("--seeds", nargs="*", type=int, default=[42])
     parser.add_argument("--only", nargs="*", help="chỉ chạy các thực nghiệm có tên này")
     parser.add_argument("--set", nargs="*", default=[], help="ghi đè thêm cho mọi thực nghiệm")
-    parser.add_argument("--runs-dir", default="runs")
-    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--runs-dir", help="mặc định: runs_small cho nhóm small_*, runs cho nhóm còn lại")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
-    if args.list or not args.group:
-        for group, items in EXPERIMENTS.items():
-            print(group)
+    if args.group == "select":
+        select(args.select_group, args.runs_dir)
+    elif args.group in EXPERIMENTS:
+        run_group(args.group, args.seeds, args.set, args.device, args.only, args.runs_dir)
+    else:
+        for group, (runs_dir, items) in EXPERIMENTS.items():
+            print(f"{group}  (-> {runs_dir}/)")
             for name, config, sets, desc in items:
-                print(f"  {name:<16} {desc:<40} {config} {' '.join(sets)}")
-        return
-    run_group(args.group, args.seeds, args.set, args.runs_dir, args.device, args.only)
+                print(f"  {name:<22} {desc:<40} {config} {' '.join(s for s in sets if s != SMALL)}")
 
 
 if __name__ == "__main__":

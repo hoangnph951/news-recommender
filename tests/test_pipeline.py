@@ -4,11 +4,12 @@ import numpy as np
 import pytest
 import torch
 
-from newsrec.analysis import bootstrap, ensemble, results_table
+from newsrec.analysis import bootstrap, ensemble, fast_auc, results_table
 from newsrec.baselines import BASELINES
 from newsrec.config import load_config, save_config
 from newsrec.data import TrainDataset, collate
 from newsrec.evaluate import metrics_report, save_run
+from newsrec.metrics import per_impression
 from newsrec.losses import augment, contrastive_loss, ranking_loss
 from newsrec.model import Popularity, build_model
 from newsrec.train import train
@@ -66,7 +67,9 @@ def test_augment_keeps_valid_history():
 
 @pytest.mark.parametrize("sets", [
     [],
+    ["model.user_encoder=attn"],
     ["model.user_encoder=cand"],
+    ["model.plm.cache_device=mmap"],
     ["model.user_encoder=mean", "model.popularity=false"],
     ["train.loss=listwise"],
     ["model.text_encoder=glove", "model.views=[text]"],
@@ -124,8 +127,54 @@ def test_baselines_and_analysis(data, data_dir, tmp_path):
 
 
 def test_every_experiment_config_builds(tiny_sets, data):
-    from newsrec.experiments import EXPERIMENTS
+    from newsrec.experiments import EXPERIMENTS, resolve
 
-    for group in EXPERIMENTS.values():
-        for name, config, sets, _ in group:
-            build_model(load_config(config, [*sets, *tiny_sets]), data)
+    for _, items in EXPERIMENTS.values():
+        for name, config, sets, _ in items:
+            build_model(load_config(resolve(config), [*sets, *tiny_sets]), data)
+
+
+def test_miner_interests_and_regularizer(cfg, data):
+    model = build_model(cfg, data)
+    assert model.user_encoder.kind == "miner"
+    ds = TrainDataset(data.split("train"), cfg["model"]["max_history"])
+    batch = collate([ds[i] for i in range(8)])
+    out = model(batch)
+    assert out["reg"].ndim == 0 and -1 <= out["reg"].item() <= 1
+    hist = out["hist_vecs"]
+    interests, weights = model.user_encoder.interests(hist, batch["history"] != 0)
+    assert interests.shape == (8, cfg["model"]["user"]["interests"], cfg["model"]["news_dim"])
+    assert torch.allclose(weights.sum(-1), torch.ones(8, interests.shape[1]), atol=1e-4)
+
+
+def test_fast_auc_matches_reference(data):
+    dev = data.split("dev")
+    scores = np.random.default_rng(0).normal(size=len(dev.cand))
+    reference = np.nanmean(per_impression(dev.label, scores, dev.cand_ptr)[:, 0])
+    assert fast_auc(dev.label, scores, dev.impression_of_candidate, len(dev)) == pytest.approx(reference)
+
+
+def test_cross_fitted_ensemble(data, data_dir, tmp_path):
+    dev = data.split("dev")
+    for name, (method, fn) in BASELINES.items():
+        scores = fn(data, dev)
+        save_run(tmp_path / name, name, method, metrics_report(dev, scores), scores)
+    report = ensemble([tmp_path / n for n in BASELINES], data_dir, "ens", tune=True, runs_dir=tmp_path)
+    metrics = json.loads((tmp_path / "ens" / "metrics.json").read_text(encoding="utf-8"))
+    assert len(metrics["fold_weights"]) == 2
+    assert report["overall"]["AUC"] > 0.9  # trọng số phải dồn về TF-IDF, baseline tốt nhất trên dữ liệu giả lập
+
+
+def test_select_writes_best_configuration(tmp_path, monkeypatch, tiny_sets, data):
+    import shutil
+    from newsrec import experiments
+
+    shutil.copytree("configs", tmp_path / "configs")
+    monkeypatch.setattr(experiments, "SELECTED", str(tmp_path / "configs" / "selected.yaml"))
+    for name, auc in [("plm_bge-base-en-v1.5", 0.70), ("plm_bert-base-uncased", 0.72), ("plm_roberta-base", 0.71)]:
+        (tmp_path / "runs" / f"{name}_seed42").mkdir(parents=True)
+        (tmp_path / "runs" / f"{name}_seed42" / "metrics.json").write_text(json.dumps({"overall": {"AUC": auc}}))
+    assert experiments.select("small_plm", tmp_path / "runs") == "plm_bert-base-uncased"
+    cfg = load_config(tmp_path / "configs" / "selected.yaml")
+    assert cfg["model"]["plm"]["name"] == "bert-base-uncased"
+    assert cfg["data"]["dir"] == "data/processed/mind_large"  # không mang data.dir của MIND-small sang

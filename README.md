@@ -8,27 +8,32 @@
 
 ## Mô hình đề xuất
 
-Giữ khung 3 thành phần của các mô hình trong slide L9 (news encoder, user encoder, click predictor)
-và cải tiến từng thành phần:
+Mục tiêu là cùng hạng với nhóm dẫn đầu [bảng xếp hạng MIND](https://msnews.github.io/) (AUC khoảng 73
+trên tập test), chứ không chỉ vượt NRMS trong slide L9 (AUC 67.76). Các đội đầu bảng đều fine-tune PLM
+cỡ BERT-base, dùng user encoder đa sở thích và ensemble; mô hình này lấy cả ba, thêm tín hiệu độ phổ
+biến theo thời gian mà các đội đó không dùng.
 
 ```
-title + abstract ─► MiniLM (cache 10 tầng dưới, fine-tune 2 tầng trên) ─► attention ─┐
-category, subcategory ─► embedding ────────────────────────────────────────────────────┼─► attention giữa các view ─► vector tin
-entity Wikidata ─► TransE embedding (entity_embedding.vec) ────────────────────────────┘
-lịch sử 50 tin ─► multi-head self-attention + additive attention ─► vector user   (+ loss học tương phản)
+title + abstract ─► PLM 768 chiều (cache tầng dưới, fine-tune 2–4 tầng trên) ─► attention ─┐
+category, subcategory ─► embedding ──────────────────────────────────────────────────────────┼─► attention giữa các view ─► vector tin
+entity Wikidata ─► TransE embedding (entity_embedding.vec) ──────────────────────────────────┘
+lịch sử 50 tin ─► MINER: 32 vector sở thích (poly attention), gộp theo từng ứng viên ─► vector user   (+ loss học tương phản)
 điểm = (1 − η) · <user, tin> + η · popularity(tin, thời điểm)     η do user quyết định (user mới → η lớn)
+cuối cùng: ensemble nhiều loại mô hình, trọng số chọn bằng cross-fitting
 ```
 
-| Cải tiến | So với | Slide |
+| Thành phần | Lấy từ | Slide |
 |---|---|---|
-| News encoder bằng mô hình ngôn ngữ pretrain (PLM) thay cho GloVe | NRMS, NAML, LSTUR | L9 |
+| News encoder PLM 768 chiều (bge-base / bert-base / roberta-base, chọn bằng thực nghiệm) | PLM-NR; mọi đội top 10 leaderboard | L9 |
 | Nhiều view: văn bản, chuyên mục, chuyên mục con, entity | NAML, DKN | L9 |
-| Độ phổ biến và độ mới theo thời gian thực, chỉ dùng dữ liệu **trước** thời điểm impression | PP-Rec, hybrid có trọng số | L7 |
+| User encoder đa sở thích, chấm theo từng ứng viên | MINER (hạng 4 leaderboard, AUC 72.75) | L9 |
+| Độ phổ biến và độ mới, chỉ dùng dữ liệu **trước** thời điểm impression | PP-Rec, hybrid có trọng số | L7 |
 | Học tương phản trên lịch sử đọc (mask, crop, reorder) | CL4Rec | L10 |
-| Ensemble nhiều seed | | L7 |
+| Ensemble nhiều loại mô hình | các đội đầu leaderboard | L7 |
 
-Các lựa chọn khác được giữ để chạy ablation: user encoder `mean` (trung bình) / `cand` (candidate-aware),
-loss `listwise` (cả impression) thay cho `sampled` (1 click + 4 tin không click).
+**Mọi lựa chọn thiết kế được quyết định bằng thực nghiệm trên MIND-small** (rẻ hơn khoảng 10 lần):
+PLM → user encoder → cách huấn luyện; lệnh `select` ghi lựa chọn thắng vào `configs/selected.yaml`.
+Ablation cũng chạy trên MIND-small. Chỉ cấu hình thắng chạy trên MIND-large (3 seed + ensemble).
 
 ## Giao thức đánh giá
 
@@ -65,15 +70,22 @@ python scripts/download_mind.py --size large             # thêm --glove để c
 python -m newsrec.preprocess --size large                # thêm --glove data/raw/glove/glove.840B.300d.txt
 ```
 
-**Huấn luyện** (cần GPU, nên dùng [notebooks/kaggle_train.ipynb](notebooks/kaggle_train.ipynb) trên Kaggle):
+**Huấn luyện** (cần GPU, nên dùng [notebooks/kaggle_train.ipynb](notebooks/kaggle_train.ipynb) trên Kaggle;
+cần tiền xử lý cả `--size small` và `--size large`):
 
 ```bash
 python -m newsrec.baselines                              # popularity, popularity 24h, TF-IDF (CPU)
-python -m newsrec.plm_cache --device cuda                # cache PLM một lần
-python -m newsrec.experiments main --seeds 42 43 44      # NRMS tái lập + mô hình đề xuất
-python -m newsrec.experiments ablation --set train.epochs=1 train.max_train_samples=1000000
-python -m newsrec.experiments --list                     # xem toàn bộ thực nghiệm
+python -m newsrec.experiments small_plm && python -m newsrec.experiments select small_plm
+python -m newsrec.experiments small_user && python -m newsrec.experiments select small_user
+python -m newsrec.experiments small_train && python -m newsrec.experiments select small_train
+python -m newsrec.experiments small_ablation             # ablation trên MIND-small
+python -m newsrec.experiments main --seeds 42 43 44      # MIND-large: NRMS tái lập + mô hình đề xuất
+python -m newsrec.experiments ensemble_members           # thành viên khác loại cho ensemble
+python -m newsrec.experiments                            # xem toàn bộ thực nghiệm
 ```
+
+Cache PLM 768 chiều chiếm khoảng 5 GB (small) và 12 GB (large); đặt `NEWSREC_PLM_CACHE` để lưu ra
+thư mục khác, `model.plm.cache_device=mmap` nếu thiếu RAM.
 
 Mỗi run nằm trong `runs/<tên>_seed<seed>/`: `config.yaml`, `best.pt`, `metrics.json`, `dev_scores.npy`,
 `news_vecs.npy`. Huấn luyện tự lưu `last.pt` khi chạm `train.time_limit_hours`; chạy lại cùng lệnh để tiếp tục.
@@ -82,7 +94,7 @@ Mỗi run nằm trong `runs/<tên>_seed<seed>/`: `config.yaml`, `best.pt`, `metr
 
 ```bash
 python -m newsrec.analysis table                         # bảng mean ± std -> results.md
-python -m newsrec.analysis ensemble runs/full_seed42 runs/full_seed43 runs/full_seed44 --name ens_full
+python -m newsrec.analysis ensemble runs/full_seed42 runs/full_attn_seed42 runs/recent_pop --name ens_all --tune
 python -m newsrec.analysis bootstrap runs/full_seed42 runs/nrms_glove_seed42
 ```
 
@@ -139,4 +151,5 @@ docs/             đề xuất đề tài
 - Qi et al. 2021. *PP-Rec: News Recommendation with Personalized User Interest and Time-aware News Popularity*. ACL.
 - Xie et al. 2022. *Contrastive Learning for Sequential Recommendation* (CL4Rec). ICDE.
 - Iana et al. 2023. *Simplifying Content-Based Neural News Recommendation: On User Modeling and Training Objectives*. SIGIR.
-- Wang et al. 2020. *MiniLM*. NeurIPS. Mô hình dùng: `sentence-transformers/all-MiniLM-L12-v2`.
+- Li et al. 2022. *MINER: Multi-Interest Matching Network for News Recommendation*. ACL.
+- Xiao et al. 2023. *C-Pack: Packaged Resources To Advance General Chinese Embedding* (BGE). PLM mặc định: `BAAI/bge-base-en-v1.5`.

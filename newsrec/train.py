@@ -125,6 +125,8 @@ def train(cfg, out_dir, device="cpu", resume=False):
                     loss = loss + cl["weight"] * contrastive_loss(model.user_encoder, out_["hist_vecs"], batch["history"],
                                                                   cl.get("augment", ["mask", "crop", "reorder"]),
                                                                   cl.get("temperature", 0.2))
+                if "reg" in out_:  # MINER: giữ các vector sở thích khác nhau
+                    loss = loss + cfg["model"]["user"].get("reg_weight", 0.1) * out_["reg"]
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)

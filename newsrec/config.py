@@ -21,6 +21,7 @@ def load_config(path, overrides=()):
     cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if "base" in cfg:
         cfg = merge(load_config(path.parent / cfg.pop("base")), cfg)
+    overrides = [*cfg.pop("overrides", []), *overrides]  # ví dụ configs/selected.yaml do bước chọn cấu hình ghi ra
     for item in overrides:
         key, _, value = item.partition("=")
         node = cfg

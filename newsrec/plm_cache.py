@@ -5,11 +5,17 @@ Fine-tune toàn bộ PLM trên MIND-large (khoảng 3,4 triệu click, mỗi m�
 rồi lưu lại output, và khi huấn luyện chỉ fine-tune `finetune_layers` tầng trên cùng.
 Với finetune_layers = 0, PLM được đóng băng hoàn toàn.
 
+Kích thước cache = số tin × max_len × hidden × 2 byte. Với PLM 768 chiều, max_len 48:
+MIND-large (161k tin) khoảng 12 GB, MIND-small (65k tin) khoảng 5 GB. Đặt biến môi trường
+NEWSREC_PLM_CACHE để lưu cache ra thư mục khác (ví dụ ổ tạm của Kaggle, không tính vào 20 GB output);
+cache bị thiếu sẽ được tự tạo lại khi huấn luyện.
+
 Chạy:
     python -m newsrec.plm_cache --data data/processed/mind_large --device cuda
 """
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 
@@ -19,13 +25,15 @@ from tqdm import tqdm
 
 from newsrec.data import MindData
 
-DEFAULTS = {"name": "sentence-transformers/all-MiniLM-L12-v2", "fields": "title_abstract", "max_len": 48, "finetune_layers": 2}
+DEFAULTS = {"name": "BAAI/bge-base-en-v1.5", "fields": "title_abstract", "max_len": 48, "finetune_layers": 2}
 
 
 def cache_dir(data_dir, plm_cfg):
     cfg = {**DEFAULTS, **plm_cfg}
     slug = re.sub(r"[^A-Za-z0-9]+", "-", cfg["name"]).strip("-")
-    return Path(data_dir) / "plm" / f"{slug}_{cfg['fields']}_{cfg['max_len']}_top{cfg['finetune_layers']}"
+    override = os.environ.get("NEWSREC_PLM_CACHE")
+    root = Path(override) / Path(data_dir).name if override else Path(data_dir) / "plm"
+    return root / f"{slug}_{cfg['fields']}_{cfg['max_len']}_top{cfg['finetune_layers']}"
 
 
 def load_plm(name, **kwargs):
@@ -76,24 +84,37 @@ def build_cache(data, plm_cfg, device="cpu", batch_size=256):
 
 
 class PLMCache:
-    """Hidden state đã tính sẵn, đặt trên CPU (mặc định) hoặc GPU nếu đủ bộ nhớ."""
+    """Hidden state đã tính sẵn.
+
+    device: "cpu"  nạp toàn bộ vào RAM (mặc định)
+            "mmap" đọc thẳng từ đĩa theo từng batch (khi RAM không đủ)
+            "cuda" đặt lên GPU (nhanh nhất, cần đủ VRAM)
+    """
 
     def __init__(self, directory, device="cpu"):
         directory = Path(directory)
         if not (directory / "meta.json").exists():
             raise FileNotFoundError(f"Chưa có PLM cache ở {directory}. Chạy: python -m newsrec.plm_cache")
         self.meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
-        self.states = torch.from_numpy(np.load(directory / "states.npy"))
+        self.mmap = device == "mmap"
         self.mask = torch.from_numpy(np.load(directory / "mask.npy"))
-        self.device = torch.device(device)
-        if self.device.type == "cuda":
-            self.states, self.mask = self.states.to(self.device), self.mask.to(self.device)
-        elif torch.cuda.is_available():
-            self.states = self.states.pin_memory()
+        if self.mmap:
+            self.states = np.load(directory / "states.npy", mmap_mode="r")
+            self.device = torch.device("cpu")
+        else:
+            self.states = torch.from_numpy(np.load(directory / "states.npy"))
+            self.device = torch.device(device)
+            if self.device.type == "cuda":
+                self.states, self.mask = self.states.to(self.device), self.mask.to(self.device)
 
     def lookup(self, ids, device):
         ids = ids.to(self.device)
-        return self.states[ids].to(device, non_blocking=True), self.mask[ids].to(device, non_blocking=True)
+        if self.mmap:
+            order = ids.numpy()
+            states = torch.from_numpy(np.ascontiguousarray(self.states[order]))
+        else:
+            states = self.states[ids]
+        return states.to(device, non_blocking=True), self.mask[ids].to(device, non_blocking=True)
 
 
 def main():

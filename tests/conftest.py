@@ -86,7 +86,7 @@ def tiny_plm(tmp_path_factory):
     words = sorted({w for ws in TOPICS.values() for w in ws} | {"abstract", "about"})
     (d / "vocab.txt").write_text("\n".join(["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", *words]) + "\n")
     BertTokenizerFast(str(d / "vocab.txt")).save_pretrained(d)
-    config = BertConfig(vocab_size=5 + len(words), hidden_size=32, num_hidden_layers=3, num_attention_heads=2,
+    config = BertConfig(vocab_size=5 + len(words), hidden_size=32, num_hidden_layers=5, num_attention_heads=2,
                         intermediate_size=64, max_position_embeddings=64)
     BertModel(config).save_pretrained(d)
     return str(d)
