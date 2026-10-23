@@ -53,10 +53,12 @@ EXPERIMENTS = {
         ("abl_no_pop", SELECTED, [SMALL, "model.popularity=false"], "Bỏ popularity"),
         ("abl_no_recency", SELECTED, [SMALL, "model.user.recency=none"], "Bỏ embedding vị trí (sở thích ngắn hạn)"),
         ("abl_no_cf", SELECTED, [SMALL, "model.cf=false"], "Bỏ lọc cộng tác (đồ thị đồng-click)"),
+        ("abl_no_recent_sim", SELECTED, [SMALL, "model.recent_sim=0"], "Bỏ độ giống với các tin vừa đọc"),
         ("abl_no_cl", SELECTED, [SMALL, "train.contrastive.weight=0"], "Bỏ học tương phản"),
         ("abl_frozen_plm", SELECTED, [SMALL, "model.plm.freeze=true"], "PLM đóng băng"),
         ("abl_plm_only", SELECTED, [SMALL, "model.views=[text]", "model.user_encoder=attn", "model.popularity=false",
-                                    "model.cf=false", "train.contrastive.weight=0", "model.user.recency=none"],
+                                    "model.cf=false", "train.contrastive.weight=0", "model.user.recency=none",
+                                    "model.recent_sim=0"],
          "Chỉ thay GloVe bằng PLM"),
     ]),
     "main": ("runs", [

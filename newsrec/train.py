@@ -155,9 +155,11 @@ def train(cfg, out_dir, device="cpu", resume=False):
     scores, vecs = evaluate_split(model, data, cfg, "dev", np.arange(len(dev)), device)
     report = metrics_report(dev, scores)
     print_report("dev (đầy đủ)", report)
-    save_run(out, cfg["name"], cfg.get("method", cfg["name"]), report, scores,
-             {"seed": t_cfg["seed"], "train_history": state["history"],
-              "params": sum(p.numel() for p in model.parameters() if p.requires_grad)})
+    extra = {"seed": t_cfg["seed"], "train_history": state["history"],
+             "params": sum(p.numel() for p in model.parameters() if p.requires_grad)}
+    if model.recent_sim is not None:  # dấu của hệ số cho biết tin giống tin vừa đọc được cộng hay trừ điểm
+        extra["recent_sim_weight"] = round(model.recent_sim.weight.item(), 4)
+    save_run(out, cfg["name"], cfg.get("method", cfg["name"]), report, scores, extra)
     np.save(out / "news_vecs.npy", vecs.cpu().numpy().astype(np.float16))  # demo web dùng trực tiếp
     if data.has_split("test") and cfg["eval"].get("predict_test", False):
         test = data.split("test")

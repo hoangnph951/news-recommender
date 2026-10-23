@@ -10,6 +10,7 @@ model:
   user_encoder: attn
   popularity: false
   cf: false
+  recent_sim: 0
   user:
     recency: none
 

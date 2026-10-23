@@ -18,6 +18,7 @@ category, subcategory ─► embedding ─────────────�
 entity Wikidata ─► TransE embedding (entity_embedding.vec) ──────────────────────────────────┘
 lịch sử 50 tin + embedding vị trí ─► MINER: 32 vector sở thích, gộp theo từng ứng viên ─► vector user   (+ loss học tương phản)
 cá nhân hoá = <user, tin> + điểm lọc cộng tác (đồ thị đồng-click của tập train)
+              + w · độ giống với 5 tin vừa đọc   (w học được, có dấu, khởi tạo 0)
 điểm = (1 − η) · cá nhân hoá + η · popularity(tin, thời điểm)     η do user quyết định (user mới → η lớn)
 cuối cùng: ensemble nhiều loại mô hình, trọng số chọn bằng cross-fitting
 ```
@@ -29,6 +30,7 @@ cuối cùng: ensemble nhiều loại mô hình, trọng số chọn bằng cros
 | User encoder đa sở thích, chấm theo từng ứng viên | MINER (hạng 4 leaderboard, AUC 72.75) | L9 |
 | Embedding vị trí trong lịch sử (sở thích ngắn hạn) | LSTUR, SASRec | L6, L9 |
 | Lọc cộng tác item-based: tin hay được đọc cùng nhau trong tập train | item-based CF | L2 |
+| Độ giống với các tin vừa đọc, hệ số có dấu: kiểm chứng người đọc muốn đọc tiếp chủ đề hay muốn đổi chủ đề | [Wu et al., SIGIR 2022](https://arxiv.org/abs/2108.08984) | L9 |
 | Độ phổ biến và độ mới, chỉ dùng dữ liệu **trước** thời điểm impression | PP-Rec, hybrid có trọng số | L7 |
 | Học tương phản trên lịch sử đọc (mask, crop, reorder) | CL4SRec | L10 |
 | Ensemble nhiều loại mô hình | lai song song có trọng số | L7 |

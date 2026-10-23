@@ -299,6 +299,32 @@ class CoClick(nn.Module):
         return self.proj(torch.stack([torch.log1p(s), (s > 0).float()], dim=-1)).squeeze(-1)
 
 
+# ----------------------------------------------------------------------------- đa dạng theo thời gian
+class RecentSimilarity(nn.Module):
+    """Độ giống giữa tin ứng viên và các tin vừa đọc (Wu et al., SIGIR 2022).
+
+    Đặc trưng = cosine lớn nhất giữa tin ứng viên và `last` tin đọc gần nhất (0 nếu chưa đọc tin nào),
+    nhân với một hệ số học được khởi tạo 0. Attention của user encoder chỉ cho trọng số không âm nên không
+    trừ điểm được; hệ số này có dấu. Học ra dương: tin giống tin vừa đọc được ưu tiên. Học ra âm: người đọc
+    muốn đổi chủ đề, mô hình tránh gợi ý trùng lặp (giả thuyết của bài báo).
+    """
+
+    def __init__(self, last):
+        super().__init__()
+        self.last = last
+        self.weight = nn.Parameter(torch.zeros(()))
+
+    def raw(self, hist_vecs, hist_ids, cand_vecs):  # [B, H, D], [B, H], [B, C, D] -> [B, C]
+        recent = F.normalize(hist_vecs[:, -self.last:].float(), dim=-1)  # lịch sử pad trái: cuối = mới nhất
+        valid = hist_ids[:, -self.last:] != 0
+        sim = torch.einsum("bcd,bhd->bch", F.normalize(cand_vecs.float(), dim=-1), recent)
+        best = sim.masked_fill(~valid[:, None, :], -1.0).max(-1).values
+        return torch.where(valid.any(1, keepdim=True), best, torch.zeros_like(best))
+
+    def forward(self, hist_vecs, hist_ids, cand_vecs):
+        return self.weight * self.raw(hist_vecs, hist_ids, cand_vecs)
+
+
 # ----------------------------------------------------------------------------- full model
 class NewsRecModel(nn.Module):
     def __init__(self, cfg, data, plm_cache=None, with_text=True):
@@ -328,6 +354,7 @@ class NewsRecModel(nn.Module):
             if data.cf is None:
                 raise ValueError("Thiếu cf.npz: chạy lại python -m newsrec.preprocess để xây đồ thị đồng-click")
             self.coclick = CoClick(*data.cf)
+        self.recent_sim = RecentSimilarity(m["recent_sim"]) if m.get("recent_sim") else None
 
     # --- news
     def encode_news(self, ids):
@@ -350,6 +377,8 @@ class NewsRecModel(nn.Module):
         scores = content.float()
         if self.coclick is not None:  # phần cá nhân hoá = nội dung + lọc cộng tác
             scores = scores + self.coclick(cand_ids, hist_ids)
+        if self.recent_sim is not None:
+            scores = scores + self.recent_sim(hist_vecs, hist_ids, cand_vecs)
         if self.popularity is not None:
             hist_len = hist_mask.sum(1, keepdim=True).float()
             eta = torch.sigmoid(self.gate(torch.cat([user.float(), torch.log1p(hist_len)], dim=-1)))
