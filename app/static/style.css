@@ -34,3 +34,11 @@ th, td { padding: 8px 12px; border-bottom: 1px solid var(--border); text-align: 
 th:first-child, td:first-child { text-align: left; white-space: normal; }
 tr.ref td { color: var(--muted); font-style: italic; }
 td.best { background: var(--good); font-weight: 600; }
+.filters { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; }
+.filters-title { margin: 0 0 8px; font-weight: 600; font-size: 14px; }
+.filters p { margin: 0 0 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.chip { font-size: 13px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 999px; cursor: pointer; }
+.chip input { margin: 0 4px 0 0; vertical-align: -1px; }
+.age { font-size: 13px; color: var(--muted); }
+.notice { background: var(--good); border-radius: 6px; padding: 8px 12px; font-size: 13px; }

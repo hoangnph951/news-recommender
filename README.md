@@ -8,28 +8,31 @@
 
 ## Mô hình đề xuất
 
-Mục tiêu là cùng hạng với nhóm dẫn đầu [bảng xếp hạng MIND](https://msnews.github.io/) (AUC khoảng 73
-trên tập test), chứ không chỉ vượt NRMS trong slide L9 (AUC 67.76). Các đội đầu bảng đều fine-tune PLM
-cỡ BERT-base, dùng user encoder đa sở thích và ensemble; mô hình này lấy cả ba, thêm tín hiệu độ phổ
-biến theo thời gian mà các đội đó không dùng.
+Mục tiêu là tiến gần nhóm dẫn đầu [bảng xếp hạng MIND](https://msnews.github.io/) (AUC khoảng 73 trên tập
+test), chứ không chỉ vượt NRMS trong slide L9 (AUC 67.76). Mô hình ghép thành phần của các mô hình đã công bố
+(PLM-NR, MINER, PP-Rec, CL4SRec), cộng thêm lọc cộng tác item-based và gợi ý dựa trên ràng buộc trong demo.
 
 ```
 title + abstract ─► PLM 768 chiều (cache tầng dưới, fine-tune 2–4 tầng trên) ─► attention ─┐
 category, subcategory ─► embedding ──────────────────────────────────────────────────────────┼─► attention giữa các view ─► vector tin
 entity Wikidata ─► TransE embedding (entity_embedding.vec) ──────────────────────────────────┘
-lịch sử 50 tin ─► MINER: 32 vector sở thích (poly attention), gộp theo từng ứng viên ─► vector user   (+ loss học tương phản)
-điểm = (1 − η) · <user, tin> + η · popularity(tin, thời điểm)     η do user quyết định (user mới → η lớn)
+lịch sử 50 tin + embedding vị trí ─► MINER: 32 vector sở thích, gộp theo từng ứng viên ─► vector user   (+ loss học tương phản)
+cá nhân hoá = <user, tin> + điểm lọc cộng tác (đồ thị đồng-click của tập train)
+điểm = (1 − η) · cá nhân hoá + η · popularity(tin, thời điểm)     η do user quyết định (user mới → η lớn)
 cuối cùng: ensemble nhiều loại mô hình, trọng số chọn bằng cross-fitting
 ```
 
 | Thành phần | Lấy từ | Slide |
 |---|---|---|
-| News encoder PLM 768 chiều (bge-base / bert-base / roberta-base, chọn bằng thực nghiệm) | PLM-NR; mọi đội top 10 leaderboard | L9 |
+| News encoder PLM 768 chiều (bge-base / bert-base / roberta-base, chọn bằng thực nghiệm) | PLM-NR | L9 |
 | Nhiều view: văn bản, chuyên mục, chuyên mục con, entity | NAML, DKN | L9 |
 | User encoder đa sở thích, chấm theo từng ứng viên | MINER (hạng 4 leaderboard, AUC 72.75) | L9 |
+| Embedding vị trí trong lịch sử (sở thích ngắn hạn) | LSTUR, SASRec | L6, L9 |
+| Lọc cộng tác item-based: tin hay được đọc cùng nhau trong tập train | item-based CF | L2 |
 | Độ phổ biến và độ mới, chỉ dùng dữ liệu **trước** thời điểm impression | PP-Rec, hybrid có trọng số | L7 |
-| Học tương phản trên lịch sử đọc (mask, crop, reorder) | CL4Rec | L10 |
-| Ensemble nhiều loại mô hình | các đội đầu leaderboard | L7 |
+| Học tương phản trên lịch sử đọc (mask, crop, reorder) | CL4SRec | L10 |
+| Ensemble nhiều loại mô hình | lai song song có trọng số | L7 |
+| Demo: gợi ý theo ràng buộc (chuyên mục, độ mới), tự nới lỏng khi không đủ tin | gợi ý dựa trên tri thức | L5 |
 
 **Mọi lựa chọn thiết kế được quyết định bằng thực nghiệm trên MIND-small** (rẻ hơn khoảng 10 lần):
 PLM → user encoder → cách huấn luyện; lệnh `select` ghi lựa chọn thắng vào `configs/selected.yaml`.
@@ -104,8 +107,9 @@ python -m newsrec.analysis bootstrap runs/full_seed42 runs/nrms_glove_seed42
 uvicorn app.main:app
 ```
 
-Mở http://127.0.0.1:8000: chọn user (hoặc "user mới" để xem cold-start), xem gợi ý kèm lý do và trọng số
-độ phổ biến, bấm đọc tin để gợi ý cập nhật. Click được lưu vào `data/feedback.db`. Trang `/results`
+Mở http://127.0.0.1:8000: chọn user (hoặc "user mới" để xem cold-start), chọn chuyên mục quan tâm và độ
+mới mong muốn (gợi ý dựa trên ràng buộc; hệ thống báo lại nếu phải nới lỏng), xem gợi ý kèm lý do ("Vì bạn
+đã đọc…", "Người đọc … cũng đọc tin này") và trọng số độ phổ biến, bấm đọc tin để gợi ý cập nhật. Click được lưu vào `data/feedback.db`. Trang `/results`
 hiển thị bảng kết quả của mọi run. Đổi mô hình bằng biến môi trường `NEWSREC_RUN=runs/<tên run>`.
 
 ## Test

@@ -39,6 +39,13 @@ class Recommender:
         self.user_index = {u: i for i, u in enumerate(self.user_ids) if u}
         self.now = self.data.info["stats"]["dev"]["hours"][1] + 1  # "bây giờ" = ngay sau giờ cuối của dev
         self._index_last_impressions()
+        # Thông tin cho gợi ý dựa trên ràng buộc (slide L5): chuyên mục và độ mới của từng tin
+        self.category = self.data.news["category"]
+        self.category_ids = self.meta["categories"]
+        _, shows = self.data.popularity
+        seen = shows[:, : self.now] > 0
+        self.first_seen = np.where(seen.any(1), seen.argmax(1), -1)  # -1: chưa từng được hiển thị trước "bây giờ"
+        self.cf_neighbors = self.data.cf[0] if self.data.cf is not None else None
 
         run = Path(run_dir)
         self.model = None
@@ -90,50 +97,92 @@ class Recommender:
         return {"news_id": m["news_ids"][idx], "title": m["title"][idx], "abstract": m["abstract"][idx],
                 "category": m["category"][idx], "subcategory": m["subcategory"][idx], "url": m["url"][idx], **extra}
 
+    def categories(self):
+        counts = np.bincount(self.category[1:], minlength=len(self.category_ids) + 1)
+        rows = [{"name": c, "count": int(counts[i])} for c, i in self.category_ids.items()]
+        return sorted(rows, key=lambda r: -r["count"])
+
+    def constrain(self, valid, k, categories=None, max_age_hours=None):
+        """Gợi ý dựa trên ràng buộc (slide L5): chỉ giữ tin thoả yêu cầu của người dùng.
+
+        Nếu không đủ k tin thoả mọi ràng buộc ("no solution"), nới lỏng dần: bỏ ràng buộc độ mới trước,
+        rồi đến chuyên mục, và báo lại ràng buộc nào đã bị nới.
+        """
+        by_cat = np.ones_like(valid)
+        if categories:
+            ids = [self.category_ids[c] for c in categories if c in self.category_ids]
+            by_cat = np.isin(self.category, ids)
+        by_age = np.ones_like(valid)
+        if max_age_hours:
+            by_age = (self.first_seen >= 0) & (self.now - self.first_seen <= max_age_hours)
+        relaxed = []
+        steps = [(valid & by_cat & by_age, None)]
+        if max_age_hours:
+            steps.append((valid & by_cat, "độ mới"))
+        if categories:
+            steps.append((valid & (by_age if not max_age_hours else np.ones_like(valid)), "chuyên mục"))
+        for mask, dropped in steps:
+            if dropped:
+                relaxed.append(dropped)
+            if mask.sum() >= k:
+                return mask, relaxed
+        return valid, relaxed
+
+    def also_read(self, idx, history):
+        """Giải thích kiểu lọc cộng tác: tin đã đọc là "hàng xóm" đồng-click của tin được gợi ý."""
+        if self.cf_neighbors is None:
+            return []
+        nb = set(self.cf_neighbors[idx].tolist()) - {0}
+        return [self.meta["title"][h] for h in reversed(history) if h in nb][:2]
+
     @torch.no_grad()
-    def recommend(self, user, k=10, chunk=20000):
+    def recommend(self, user, k=10, chunk=20000, categories=None, max_age_hours=None):
         history = self.history(user)
         read = set(history)
         n = self.data.info["num_news"]
-        k = min(k, n - 1 - len(read))
+        recent = history[-self.max_history:] if self.model is not None else history
+
         if self.model is None:
             scores = self.recent.astype(np.float64).copy()
-            scores[0] = -np.inf
-            scores[list(read)] = -np.inf
-            top = np.argsort(-scores)[:k]
-            return {"items": [self.news(int(i), score=round(float(scores[i]), 3)) for i in top], "popularity_weight": 1.0}
+        else:
+            hist = torch.zeros(1, self.max_history, dtype=torch.long)
+            if recent:
+                hist[0, -len(recent):] = torch.tensor(recent)
+            hist_vecs, time_ = self.vecs[hist], torch.tensor([self.now])
+            scores = np.empty(n, dtype=np.float32)
+            for start in range(1, n, chunk):
+                cands = torch.arange(start, min(start + chunk, n)).unsqueeze(0)
+                scores[start : start + cands.shape[1]] = self.model.score_vectors(
+                    hist_vecs, hist, self.vecs[cands], cands, time_)["scores"][0].numpy()
 
-        hist = torch.zeros(1, self.max_history, dtype=torch.long)
-        recent = history[-self.max_history:]
-        if recent:
-            hist[0, -len(recent):] = torch.tensor(recent)
-        hist_vecs, time_ = self.vecs[hist], torch.tensor([self.now])
-        scores = np.empty(n, dtype=np.float32)
-        for start in range(1, n, chunk):
-            cands = torch.arange(start, min(start + chunk, n)).unsqueeze(0)
-            scores[start : start + cands.shape[1]] = self.model.score_vectors(
-                hist_vecs, hist, self.vecs[cands], cands, time_)["scores"][0].numpy()
-        scores[0] = -np.inf
-        scores[list(read)] = -np.inf
-        top = np.argpartition(-scores, k)[:k]
+        valid = np.ones(n, dtype=bool)
+        valid[0] = False
+        valid[list(read)] = False  # không gợi ý lại tin đã đọc
+        k = max(0, min(k, int(valid.sum())))
+        mask, relaxed = self.constrain(valid, k, categories, max_age_hours)
+        scores = np.where(mask, scores, -np.inf)
+        top = np.argpartition(-scores, k - 1)[:k] if k else np.zeros(0, dtype=np.int64)
         top = top[np.argsort(-scores[top])]
 
-        # Giải thích: các tin trong lịch sử có trọng số attention cao nhất (L1: thuyết phục người dùng)
-        cands = torch.from_numpy(top.astype(np.int64)).unsqueeze(0)
-        weights = self.model.score_vectors(hist_vecs, hist, self.vecs[cands], cands, time_, return_weights=True)["weights"][0]
-        items = []
-        for j, i in enumerate(top):
-            w = weights[j] if weights.dim() == 2 else weights  # candidate-aware: trọng số riêng cho từng tin
-            because = [self.meta["title"][int(hist[0, p])] for p in torch.argsort(w, descending=True)[:3].tolist()
-                       if hist[0, p] != 0] if recent else []
-            items.append(self.news(int(i), score=round(float(scores[i]), 3), because=because))
-
-        eta = None
-        if self.model.popularity is not None:
-            user_vec = self.model.user_encoder(hist_vecs, hist != 0)[0]
-            hist_len = torch.tensor([[float(len(recent))]])
-            eta = float(torch.sigmoid(self.model.gate(torch.cat([user_vec, torch.log1p(hist_len)], -1))))
-        return {"items": items, "popularity_weight": eta}
+        eta, because = 1.0, {int(i): [] for i in top}
+        if self.model is not None and len(top):
+            # Giải thích: các tin trong lịch sử có trọng số attention cao nhất (L1: thuyết phục người dùng)
+            cands = torch.from_numpy(top.astype(np.int64)).unsqueeze(0)
+            weights = self.model.score_vectors(hist_vecs, hist, self.vecs[cands], cands, time_,
+                                               return_weights=True)["weights"][0]
+            for j, i in enumerate(top):
+                w = weights[j] if weights.dim() == 2 else weights  # candidate-aware: trọng số riêng cho từng tin
+                because[int(i)] = [self.meta["title"][int(hist[0, p])] for p in torch.argsort(w, descending=True)[:3].tolist()
+                                   if hist[0, p] != 0] if recent else []
+            eta = None
+            if self.model.popularity is not None:
+                user_vec = self.model.user_encoder(hist_vecs, hist != 0)[0]
+                hist_len = torch.tensor([[float(len(recent))]])
+                eta = float(torch.sigmoid(self.model.gate(torch.cat([user_vec, torch.log1p(hist_len)], -1))))
+        items = [self.news(int(i), score=round(float(scores[i]), 3), because=because[int(i)],
+                           also_read=self.also_read(int(i), history)) for i in top]
+        return {"items": items, "popularity_weight": eta, "relaxed": relaxed,
+                "constraints": {"categories": categories or [], "max_age_hours": max_age_hours}}
 
     def click(self, user, news_id):
         idx = self.meta["news_index"].get(news_id)
@@ -203,8 +252,14 @@ def history(user_id: str, limit: int = 20):
 
 
 @app.get("/api/recommend")
-def recommend(user_id: str, k: int = 10):
-    return get_recommender().recommend(user_id, k)
+def recommend(user_id: str, k: int = 10, categories: str = "", max_age_hours: int | None = None):
+    chosen = [c for c in categories.split(",") if c]
+    return get_recommender().recommend(user_id, k, categories=chosen, max_age_hours=max_age_hours)
+
+
+@app.get("/api/categories")
+def categories():
+    return get_recommender().categories()
 
 
 @app.post("/api/click")

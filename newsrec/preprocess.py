@@ -8,6 +8,7 @@ Kết quả ghi vào một thư mục (mặc định data/processed/mind_large):
   glove.npy              (tuỳ chọn) word embedding khởi tạo cho GloVe
   behaviors_<split>.npz  impression dạng CSR: hist_ptr/hist, cand_ptr/cand/label, user, time
   popularity.npz         số click / số lần hiển thị của mỗi tin theo từng giờ
+  cf.npz                 đồ thị đồng-click (chỉ từ tập train): 20 tin hàng xóm và trọng số cho mỗi tin
 
 Chỉ số tin 0 là padding. User chỉ số 0 là user không xuất hiện trong tập train.
 Thời gian được quy về số giờ kể từ 0h ngày đầu tiên của dữ liệu.
@@ -72,6 +73,54 @@ def load_glove(path, vocab, dim=300, seed=0):
                     found += 1
     print(f"GloVe phủ {found}/{len(vocab)} từ ({found / len(vocab):.1%})")
     return matrix
+
+
+def user_sequences(users, hours, hist_ptr, hist, cand_ptr, cand, label):
+    """Chuỗi đọc của mỗi user trong một tập: lịch sử (lấy ở lượt hiển thị đầu tiên) + các tin được click, theo thời gian."""
+    order = np.lexsort((hours, users))
+    first = order[np.r_[True, users[order][1:] != users[order][:-1]]]
+    clicked_imp = np.repeat(np.arange(len(users)), np.diff(cand_ptr))[label == 1]
+    clicked = cand[label == 1]
+    by_user = {}
+    for k in np.argsort(hours[clicked_imp], kind="stable"):
+        by_user.setdefault(int(users[clicked_imp[k]]), []).append(int(clicked[k]))
+    seqs = []
+    for i in first:
+        h = hist[hist_ptr[i] : hist_ptr[i + 1]]
+        seqs.append(np.concatenate([h, np.asarray(by_user.get(int(users[i]), []), dtype=h.dtype)]))
+    return seqs
+
+
+def build_coclick(seqs, num_news, window=3, top_k=20):
+    """Đồ thị đồng-click cho lọc cộng tác item-based (slide L2): hai tin là "hàng xóm" nếu hay được cùng
+    một người đọc cách nhau không quá `window` tin. Trọng số = số lần đồng-click / sqrt(n_a * n_b) (kiểu cosine).
+    Trả về (neighbors [num_news, top_k], weights [num_news, top_k]); hàng 0 và chỗ trống là 0."""
+    lengths = np.array([len(s) for s in seqs], dtype=np.int64)
+    seq = np.concatenate(seqs).astype(np.int64) if len(seqs) else np.zeros(0, np.int64)
+    owner = np.repeat(np.arange(len(seqs)), lengths)
+    a_all, b_all = [], []
+    for d in range(1, window + 1):
+        same = owner[:-d] == owner[d:]
+        a, b = seq[:-d][same], seq[d:][same]
+        keep = a != b
+        a_all += [a[keep], b[keep]]
+        b_all += [b[keep], a[keep]]
+    neighbors = np.zeros((num_news, top_k), dtype=np.int32)
+    weights = np.zeros((num_news, top_k), dtype=np.float32)
+    if not a_all or sum(len(x) for x in a_all) == 0:
+        return neighbors, weights
+    keys, counts = np.unique(np.concatenate(a_all) * num_news + np.concatenate(b_all), return_counts=True)
+    a, b = keys // num_news, keys % num_news
+    n = np.bincount(seq, minlength=num_news).astype(np.float64)
+    w = counts / np.sqrt(n[a] * n[b])
+    order = np.lexsort((-w, a))
+    a, b, w = a[order], b[order], w[order]
+    start = np.searchsorted(a, np.arange(num_news))
+    rank = np.arange(len(a)) - start[a]
+    keep = rank < top_k
+    neighbors[a[keep], rank[keep]] = b[keep]
+    weights[a[keep], rank[keep]] = w[keep]
+    return neighbors, weights
 
 
 def build(split_dirs, out_dir, max_title_len=30, min_word_freq=1, max_entities=8, glove_path=None):
@@ -148,7 +197,12 @@ def build(split_dirs, out_dir, max_title_len=30, min_word_freq=1, max_entities=8
             "hours": [int(hours.min()), int(hours.max())],
         }
         print(f"{split}: {stats[split]}")
+        if split == "train":  # đồ thị đồng-click chỉ xây từ tập train để không rò rỉ dữ liệu dev
+            train_seqs = user_sequences(users, hours, hist_ptr, hist, cand_ptr, cand, label)
     np.savez_compressed(out / "popularity.npz", clicks=clicks, shows=shows)
+    cf_neighbors, cf_weights = build_coclick(train_seqs, len(news_index) + 1)
+    np.savez_compressed(out / "cf.npz", neighbors=cf_neighbors, weights=cf_weights)
+    print(f"đồ thị đồng-click: {int((cf_neighbors[:, 0] > 0).sum())} tin có hàng xóm")
 
     with open(out / "meta.pkl", "wb") as f:
         pickle.dump({

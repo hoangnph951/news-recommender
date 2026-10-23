@@ -80,6 +80,15 @@ class MindData:
         with np.load(self.dir / "popularity.npz") as f:
             return f["clicks"], f["shows"]
 
+    @cached_property
+    def cf(self):
+        """(neighbors, weights) của đồ thị đồng-click, hoặc None nếu dữ liệu tiền xử lý từ bản cũ."""
+        path = self.dir / "cf.npz"
+        if not path.exists():
+            return None
+        with np.load(path) as f:
+            return f["neighbors"], f["weights"]
+
     def has_split(self, name):
         return (self.dir / f"behaviors_{name}.npz").exists()
 

@@ -17,7 +17,21 @@
 </header>
 <main class="grid">
   <section>
+    <div class="filters" id="filters">
+      <p class="filters-title">Yêu cầu của bạn <span class="muted">(gợi ý dựa trên ràng buộc)</span></p>
+      <p id="new-user-hint" class="muted" hidden>Bạn chưa có lịch sử đọc: hãy chọn chuyên mục quan tâm để nhận gợi ý phù hợp.</p>
+      <div id="cats" class="chips"></div>
+      <label class="age">Chỉ lấy tin trong
+        <select id="age">
+          <option value="">mọi thời điểm</option>
+          <option value="6">6 giờ gần đây</option>
+          <option value="24">24 giờ gần đây</option>
+          <option value="72">72 giờ gần đây</option>
+        </select>
+      </label>
+    </div>
     <h2>Gợi ý cho bạn <span id="pop" class="muted"></span></h2>
+    <p id="relaxed" class="notice" hidden></p>
     <div id="recs"><p class="muted">Đang tải…</p></div>
   </section>
   <section class="history"><h2>Lịch sử đọc</h2><div id="history"></div></section>
@@ -27,24 +41,33 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const get = (url) => fetch(url).then((r) => r.json());
 const user = () => $("user").value;
+const chosen = () => [...document.querySelectorAll("#cats input:checked")].map((el) => el.value);
 
 function card(n, full) {
   const because = (n.because || []).length
     ? `<p class="because">Vì bạn đã đọc: ${n.because.map((t) => `“${esc(t)}”`).join(", ")}</p>` : "";
+  const alsoRead = (n.also_read || []).length
+    ? `<p class="because">Người đọc ${n.also_read.map((t) => `“${esc(t)}”`).join(", ")} cũng đọc tin này</p>` : "";
   return `<article class="card">
     ${n.score !== undefined ? `<span class="score">${n.score}</span>` : ""}
     <span class="tag">${esc(n.category)} / ${esc(n.subcategory)}</span>
     <h3>${esc(n.title)}</h3>
-    ${full ? `<p>${esc(n.abstract)}</p>${because}<button data-id="${esc(n.news_id)}">Đọc tin này</button>` : ""}
+    ${full ? `<p>${esc(n.abstract)}</p>${because}${alsoRead}<button data-id="${esc(n.news_id)}">Đọc tin này</button>` : ""}
   </article>`;
 }
 
 async function refresh() {
   const u = encodeURIComponent(user());
-  const [rec, history] = await Promise.all([get(`/api/recommend?user_id=${u}&k=10`), get(`/api/history?user_id=${u}`)]);
-  $("recs").innerHTML = rec.items.map((n) => card(n, true)).join("");
+  const params = new URLSearchParams({ user_id: user(), k: "10", categories: chosen().join(",") });
+  if ($("age").value) params.set("max_age_hours", $("age").value);
+  const [rec, history] = await Promise.all([get(`/api/recommend?${params}`), get(`/api/history?user_id=${u}`)]);
+  $("recs").innerHTML = rec.items.map((n) => card(n, true)).join("") || '<p class="muted">Không có tin nào</p>';
   $("pop").textContent = rec.popularity_weight == null ? "" : `· trọng số độ phổ biến ${(rec.popularity_weight * 100).toFixed(0)}%`;
+  $("relaxed").hidden = !rec.relaxed.length;
+  $("relaxed").textContent = rec.relaxed.length
+    ? `Không đủ tin thoả mọi yêu cầu, hệ thống đã nới lỏng ràng buộc: ${rec.relaxed.join(", ")}.` : "";
   $("history").innerHTML = history.map((n) => card(n, false)).join("") || '<p class="muted">Chưa có lịch sử</p>';
+  $("new-user-hint").hidden = history.length > 0;
 }
 
 $("recs").addEventListener("click", async (e) => {
@@ -57,12 +80,16 @@ $("recs").addEventListener("click", async (e) => {
 });
 
 (async () => {
-  const [info, users] = await Promise.all([get("/api/info"), get("/api/users")]);
+  const [info, users, cats] = await Promise.all([get("/api/info"), get("/api/users"), get("/api/categories")]);
   $("method").textContent = `${info.method} · ${info.num_news.toLocaleString()} tin`;
   $("user").insertAdjacentHTML("beforeend",
     users.map((u) => `<option value="${esc(u.user_id)}">${esc(u.user_id)} (${u.history_len} tin đã đọc)</option>`).join(""));
   $("user").selectedIndex = users.length ? 1 : 0;
+  $("cats").innerHTML = cats.map((c) =>
+    `<label class="chip"><input type="checkbox" value="${esc(c.name)}"> ${esc(c.name)}</label>`).join("");
   $("user").addEventListener("change", refresh);
+  $("cats").addEventListener("change", refresh);
+  $("age").addEventListener("change", refresh);
   refresh();
 })();
 </script>

@@ -71,6 +71,7 @@ def test_augment_keeps_valid_history():
     ["model.user_encoder=cand"],
     ["model.plm.cache_device=mmap"],
     ["model.user.recency=none"],
+    ["model.cf=false"],
     ["model.user_encoder=mean", "model.popularity=false"],
     ["train.loss=listwise"],
     ["model.text_encoder=glove", "model.views=[text]"],

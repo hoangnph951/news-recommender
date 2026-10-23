@@ -9,6 +9,9 @@ model:
   views: [text]
   user_encoder: attn
   popularity: false
+  cf: false
+  user:
+    recency: none
 
 train:
   contrastive:

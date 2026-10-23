@@ -10,6 +10,7 @@ Mọi biến thể dùng chung một lớp `NewsRecModel`, bật/tắt từng th
   model.user_encoder : attn (NRMS) | mean (trung bình, late fusion) | cand (candidate-aware)
   model.popularity   : cộng thêm điểm phổ biến/độ mới của tin, trọng số do user quyết định
                        (ý tưởng PP-Rec; hybrid có trọng số, slide L7)
+  model.cf           : cộng điểm lọc cộng tác item-based từ đồ thị đồng-click (slide L2)
 """
 import math
 
@@ -270,6 +271,34 @@ class Popularity(nn.Module):
         return self.mlp(self.features(ids, time)).squeeze(-1)
 
 
+# ----------------------------------------------------------------------------- lọc cộng tác
+class CoClick(nn.Module):
+    """Lọc cộng tác item-based (slide L2) trên đồ thị đồng-click của tập train.
+
+    Điểm thô của một tin ứng viên = tổng trọng số của các "hàng xóm" của nó có mặt trong lịch sử đọc,
+    tức "người đọc những tin bạn đã đọc cũng hay đọc tin này". Tin mới chưa có ai đọc thì điểm 0, khi đó
+    phần nội dung (news encoder) gánh việc gợi ý. Một lớp tuyến tính nhỏ học cách cộng điểm này vào
+    điểm nội dung; khởi tạo 0 nên lúc đầu không làm thay đổi mô hình.
+    """
+
+    def __init__(self, neighbors, weights):
+        super().__init__()
+        self.register_buffer("neighbors", torch.as_tensor(neighbors, dtype=torch.long), persistent=False)
+        self.register_buffer("weights", torch.as_tensor(weights, dtype=torch.float32), persistent=False)
+        self.proj = nn.Linear(2, 1)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def raw(self, cand_ids, hist_ids):  # [B, C], [B, H] -> [B, C]
+        nb = self.neighbors[cand_ids]                                         # [B, C, K]
+        hit = (nb.unsqueeze(-1) == hist_ids[:, None, None, :]) & (hist_ids != 0)[:, None, None, :]
+        return (self.weights[cand_ids] * hit.any(-1)).sum(-1)
+
+    def forward(self, cand_ids, hist_ids):
+        s = self.raw(cand_ids, hist_ids)
+        return self.proj(torch.stack([torch.log1p(s), (s > 0).float()], dim=-1)).squeeze(-1)
+
+
 # ----------------------------------------------------------------------------- full model
 class NewsRecModel(nn.Module):
     def __init__(self, cfg, data, plm_cache=None, with_text=True):
@@ -294,6 +323,11 @@ class NewsRecModel(nn.Module):
         self.user_encoder = UserEncoder(m["user_encoder"], dim, m["user"], m["max_history"])
         self.popularity = Popularity(*data.popularity) if m.get("popularity") else None
         self.gate = nn.Linear(dim + 1, 1) if self.popularity is not None else None
+        self.coclick = None
+        if m.get("cf"):
+            if data.cf is None:
+                raise ValueError("Thiếu cf.npz: chạy lại python -m newsrec.preprocess để xây đồ thị đồng-click")
+            self.coclick = CoClick(*data.cf)
 
     # --- news
     def encode_news(self, ids):
@@ -314,6 +348,8 @@ class NewsRecModel(nn.Module):
         else:
             content = torch.einsum("bd,bcd->bc", user, cand_vecs)
         scores = content.float()
+        if self.coclick is not None:  # phần cá nhân hoá = nội dung + lọc cộng tác
+            scores = scores + self.coclick(cand_ids, hist_ids)
         if self.popularity is not None:
             hist_len = hist_mask.sum(1, keepdim=True).float()
             eta = torch.sigmoid(self.gate(torch.cat([user.float(), torch.log1p(hist_len)], dim=-1)))

@@ -1,6 +1,6 @@
 # Cấu hình đầy đủ của mô hình đề xuất. Các file khác kế thừa file này và chỉ ghi đè phần khác biệt.
 name: full
-method: "Đề xuất: PLM-768 multi-view + MINER + vị trí + popularity + CL"
+method: "Đề xuất: PLM-768 multi-view + MINER + vị trí + CF + popularity + CL"
 
 data:
   dir: data/processed/mind_large
@@ -32,6 +32,7 @@ model:
     reg_weight: 0.1                 # trọng số loss giữ các vector sở thích khác nhau
     recency: position               # position (embedding theo vị trí, sở thích ngắn hạn) | none
   popularity: true
+  cf: true                          # lọc cộng tác item-based trên đồ thị đồng-click (L2)
   max_history: 50
 
 train:
