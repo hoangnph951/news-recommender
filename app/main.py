@@ -45,7 +45,8 @@ class Recommender:
         _, shows = self.data.popularity
         seen = shows[:, : self.now] > 0
         self.first_seen = np.where(seen.any(1), seen.argmax(1), -1)  # -1: chưa từng được hiển thị trước "bây giờ"
-        self.cf_neighbors = self.data.cf[0] if self.data.cf is not None else None
+        # "bây giờ" nằm sau ngày cuối của train nên dùng ảnh chụp cuối của đồ thị đồng-click, giống mô hình
+        self.cf_neighbors = self.data.cf[0][-1] if self.data.cf is not None else None
 
         run = Path(run_dir)
         self.model = None

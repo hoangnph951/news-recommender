@@ -5,8 +5,10 @@ Chạy:
     python -m newsrec.train --config configs/full.yaml --set train.seed=2 --name full_seed2
     python -m newsrec.train --config configs/full.yaml --resume      # chạy tiếp sau khi bị ngắt
 
-Kaggle giới hạn mỗi phiên 12 giờ: khi chạm train.time_limit_hours, script lưu last.pt rồi
-dừng. Chạy lại cùng lệnh với --resume để huấn luyện tiếp từ đúng vị trí đó.
+Mỗi phiên Kaggle/Colab có giới hạn thời gian: khi chạm train.time_limit_hours, script lưu last.pt rồi
+dừng. Chạy lại cùng lệnh với --resume để huấn luyện tiếp từ đúng vị trí đó. Nếu train xong mà thời gian còn lại
+không đủ cho đánh giá cuối (train.final_eval_hours), việc đánh giá được để sang lần chạy sau.
+Trong lúc train, progress.json ghi số bước đã chạy và tốc độ để ước lượng thời gian còn lại.
 """
 import argparse
 import json
@@ -22,7 +24,8 @@ from tqdm import tqdm
 
 from newsrec.config import load_config, save_config
 from newsrec.data import MindData, ResumableSampler, TrainDataset, collate
-from newsrec.evaluate import metrics_report, news_vectors, print_report, save_run, score_impressions, write_prediction
+from newsrec.evaluate import (SELECT_FRAC, dev_report, metrics_report, news_vectors, predict_test, print_report, save_run,
+                              score_impressions, split_dev)
 from newsrec.losses import contrastive_loss, ranking_loss
 from newsrec.metrics import format_metrics
 from newsrec.model import build_model
@@ -62,9 +65,12 @@ def train(cfg, out_dir, device="cpu", resume=False):
     dataset = TrainDataset(data.split("train"), cfg["model"]["max_history"], t_cfg["loss"], t_cfg["npratio"],
                            t_cfg["max_candidates"], t_cfg.get("max_train_samples"), t_cfg["seed"])
     dev = data.split("dev")
-    rng = np.random.default_rng(0)  # tập con dev cố định để chọn checkpoint trong lúc huấn luyện
-    n_sub = t_cfg.get("eval_subset") or len(dev)
-    dev_subset = np.sort(rng.choice(len(dev), min(n_sub, len(dev)), replace=False))
+    # Chọn checkpoint chỉ trên phần "chọn" của dev (nửa đầu theo thời gian); phần báo cáo không được nhìn thấy
+    select_frac = cfg["eval"].get("select_frac", SELECT_FRAC)
+    dev_select, _ = split_dev(dev, select_frac)
+    rng = np.random.default_rng(0)  # tập con cố định để chọn checkpoint trong lúc huấn luyện
+    n_sub = t_cfg.get("eval_subset") or len(dev_select)
+    dev_subset = np.sort(rng.choice(dev_select, min(n_sub, len(dev_select)), replace=False))
 
     model = build_model(cfg, data).to(device)
     optimizer = make_optimizer(model, t_cfg)
@@ -88,10 +94,25 @@ def train(cfg, out_dir, device="cpu", resume=False):
         torch.set_rng_state(ckpt["torch_rng"])
         print(f"Tiếp tục từ epoch {state['epoch'] + 1}, bước {state['step_in_epoch']}")
 
+    def atomic_save(obj, path):
+        # ghi ra file tạm rồi đổi tên: phiên bị ngắt (hoặc đang đồng bộ lên kho lưu trữ) giữa lúc ghi thì file cũ
+        # vẫn còn nguyên
+        tmp = path.with_name(path.name + ".tmp")
+        torch.save(obj, tmp)
+        tmp.replace(path)
+
+    def write_progress():
+        info = {"global_step": state["global_step"], "total_steps": total_steps, "epoch": state["epoch"],
+                "sec_per_step": round(state.get("session_seconds", 0.0) / max(state.get("session_steps", 0), 1), 4),
+                "best_auc": state["best_auc"], "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+        info["eta_hours"] = round((total_steps - state["global_step"]) * info["sec_per_step"] / 3600, 2)
+        (out / "progress.json").write_text(json.dumps(info, indent=1), encoding="utf-8")
+
     def save_last():
-        torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                    "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(), "state": state,
-                    "py_rng": random.getstate(), "torch_rng": torch.get_rng_state()}, out / "last.pt")
+        atomic_save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                     "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(), "state": state,
+                     "py_rng": random.getstate(), "torch_rng": torch.get_rng_state()}, out / "last.pt")
+        write_progress()
 
     def validate():
         scores, _ = evaluate_split(model, data, cfg, "dev", dev_subset, device)
@@ -100,13 +121,20 @@ def train(cfg, out_dir, device="cpu", resume=False):
         print(f"[bước {state['global_step']}] dev-subset: {format_metrics(report['overall'])}")
         if report["overall"]["AUC"] > state["best_auc"]:
             state["best_auc"] = report["overall"]["AUC"]
-            torch.save({"model": model.state_dict()}, out / "best.pt")
+            atomic_save({"model": model.state_dict()}, out / "best.pt")
             print("  -> lưu best.pt")
         model.train()
 
     cl = t_cfg.get("contrastive") or {}
     started, limit = time.time(), t_cfg.get("time_limit_hours") or float("inf")
     eval_every = t_cfg.get("eval_every") or 0
+    save_every = t_cfg.get("save_every") or 0  # lưu last.pt mỗi N bước, phòng phiên bị ngắt đột ngột (Colab)
+    save_minutes = t_cfg.get("save_every_minutes") or 0  # hoặc mỗi N phút (không phụ thuộc tốc độ GPU)
+    last_saved = time.time()
+    state["session_seconds"], state["session_steps"] = 0.0, 0  # tốc độ đo trong phiên này
+    history_cache = model.history_cache()  # cache vector lịch sử (fine-tune mọi tầng PLM nhanh hơn nhiều lần)
+    if history_cache is not None and state["epoch"] < t_cfg["epochs"]:
+        history_cache.refresh_cache()
     num_workers = t_cfg.get("num_workers", 0)
     while state["epoch"] < t_cfg["epochs"]:
         sampler = ResumableSampler(len(dataset), t_cfg["seed"], state["epoch"], state["step_in_epoch"] * t_cfg["batch_size"])
@@ -116,19 +144,39 @@ def train(cfg, out_dir, device="cpu", resume=False):
         bar = tqdm(loader, desc=f"epoch {state['epoch'] + 1}/{t_cfg['epochs']}", initial=state["step_in_epoch"],
                    total=steps_per_epoch, mininterval=10)
         running = None
+        tick = time.time()  # đo thời gian train thuần (gồm nạp batch, không gồm đánh giá và lưu checkpoint)
         for batch in bar:
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            with torch.autocast("cuda", enabled=use_amp):
-                out_ = model(batch)
-                loss = ranking_loss(out_["scores"], batch["target"], batch["cand_mask"])
-                if cl.get("weight", 0) > 0:
-                    loss = loss + cl["weight"] * contrastive_loss(model.user_encoder, out_["hist_vecs"], batch["history"],
-                                                                  cl.get("augment", ["mask", "crop", "reorder"]),
-                                                                  cl.get("temperature", 0.2))
-                if "reg" in out_:  # MINER: giữ các vector sở thích khác nhau
-                    loss = loss + cfg["model"]["user"].get("reg_weight", 0.1) * out_["reg"]
-            optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
+            try:
+                with torch.autocast("cuda", enabled=use_amp):
+                    out_ = model(batch)
+                    loss = ranking_loss(out_["scores"], batch["target"], batch["cand_mask"])
+                    if cl.get("weight", 0) > 0:
+                        loss = loss + cl["weight"] * contrastive_loss(model.user_encoder, out_["hist_vecs"], batch["history"],
+                                                                      cl.get("augment", ["mask", "crop", "reorder"]),
+                                                                      cl.get("temperature", 0.2))
+                    if "reg" in out_:  # MINER: giữ các vector sở thích khác nhau
+                        loss = loss + cfg["model"]["user"].get("reg_weight", 0.1) * out_["reg"]
+                optimizer.zero_grad(set_to_none=True)
+                scaler.scale(loss).backward()
+                oom = False
+            except torch.cuda.OutOfMemoryError:
+                oom = True  # xử lý ngoài khối except để bộ nhớ của batch lỗi được giải phóng hẳn
+            if oom:
+                # Hiếm khi một batch có quá nhiều tin khác nhau (lịch sử dài) làm tràn VRAM: bỏ qua batch đó thay vì
+                # dừng cả run. Số batch bị bỏ được ghi lại; nếu nhiều thì giảm train.batch_size.
+                out_ = loss = None
+                optimizer.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                state["oom_skipped"] = state.get("oom_skipped", 0) + 1
+                print(f"[bước {state['global_step']}] hết VRAM, bỏ qua batch (tổng {state['oom_skipped']})")
+                if state["oom_skipped"] > max(50, 0.01 * total_steps):
+                    raise RuntimeError("Quá nhiều batch tràn VRAM: giảm train.batch_size hoặc model.plm.max_len")
+                state["step_in_epoch"] += 1
+                state["global_step"] += 1
+                scheduler.step()
+                tick = time.time()
+                continue
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), t_cfg.get("grad_clip", 1.0))
             scaler.step(optimizer)
@@ -138,33 +186,54 @@ def train(cfg, out_dir, device="cpu", resume=False):
             state["global_step"] += 1
             running = loss.item() if running is None else 0.98 * running + 0.02 * loss.item()
             bar.set_postfix(loss=f"{running:.4f}", refresh=False)
+            state["train_seconds"] = state.get("train_seconds", 0.0) + time.time() - tick
+            state["session_seconds"] += time.time() - tick
+            state["session_steps"] += 1
+            if history_cache is not None and state["global_step"] % history_cache.refresh_every == 0:
+                history_cache.refresh_cache()
+            if state["session_steps"] % 200 == 0:
+                write_progress()
             if eval_every and state["global_step"] % eval_every == 0:
                 validate()
+            due = save_minutes and time.time() - last_saved > save_minutes * 60
+            if due or (save_every and state["global_step"] % save_every == 0):
+                save_last()
+                last_saved = time.time()
             if (time.time() - started) / 3600 > limit:
                 save_last()
                 (out / "INCOMPLETE").write_text("chạy lại với --resume", encoding="utf-8")
                 print(f"Hết thời gian cho phép, đã lưu {out / 'last.pt'}. Chạy lại với --resume.")
                 return None
+            tick = time.time()
         state["epoch"] += 1
         state["step_in_epoch"] = 0
         validate()
         save_last()
 
-    # ---- đánh giá đầy đủ với checkpoint tốt nhất
+    # ---- đánh giá đầy đủ với checkpoint tốt nhất (dev và test); không đủ thời gian thì để lần chạy sau
+    if (time.time() - started) / 3600 + t_cfg.get("final_eval_hours", 0) > limit:
+        (out / "INCOMPLETE").write_text("đã train xong, còn đánh giá cuối: chạy lại với --resume", encoding="utf-8")
+        print("Đã train xong nhưng không đủ thời gian cho đánh giá cuối. Chạy lại với --resume để đánh giá.")
+        return None
+    eval_started = time.time()
     model.load_state_dict(torch.load(out / "best.pt", map_location=device)["model"])
     scores, vecs = evaluate_split(model, data, cfg, "dev", np.arange(len(dev)), device)
-    report = metrics_report(dev, scores)
-    print_report("dev (đầy đủ)", report)
-    extra = {"seed": t_cfg["seed"], "train_history": state["history"],
-             "params": sum(p.numel() for p in model.parameters() if p.requires_grad)}
+    report = dev_report(dev, scores, select_frac)
+    print_report("dev (phần báo cáo)", report)
+    extra = {"seed": t_cfg["seed"], "train_history": state["history"], "oom_skipped": state.get("oom_skipped", 0),
+             "params": sum(p.numel() for p in model.parameters() if p.requires_grad),
+             # thời gian để ước lượng chi phí: giây cho mỗi bước train (cộng dồn qua các phiên)
+             "timing": {"steps": state["global_step"], "train_seconds": round(state.get("train_seconds", 0.0), 1),
+                        "sec_per_step": round(state.get("train_seconds", 0.0) / max(state["global_step"], 1), 4)}}
     if model.recent_sim is not None:  # dấu của hệ số cho biết tin giống tin vừa đọc được cộng hay trừ điểm
         extra["recent_sim_weight"] = round(model.recent_sim.weight.item(), 4)
     save_run(out, cfg["name"], cfg.get("method", cfg["name"]), report, scores, extra)
     np.save(out / "news_vecs.npy", vecs.cpu().numpy().astype(np.float16))  # demo web dùng trực tiếp
     if data.has_split("test") and cfg["eval"].get("predict_test", False):
-        test = data.split("test")
-        write_prediction(test, score_impressions(model, test, vecs, np.arange(len(test)), cfg["model"]["max_history"],
-                                                 cfg["eval"]["batch_size"]), out / "prediction")
+        predict_test(model, data, vecs, cfg, out)
+    timing = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+    timing["timing"]["final_eval_seconds"] = round(time.time() - eval_started, 1)  # đánh giá dev đầy đủ (+ test)
+    (out / "metrics.json").write_text(json.dumps(timing, indent=2, ensure_ascii=False), encoding="utf-8")
     (out / "INCOMPLETE").unlink(missing_ok=True)
     return report
 

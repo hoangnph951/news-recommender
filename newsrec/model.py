@@ -18,10 +18,19 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
-from newsrec.plm_cache import PLMCache, build_cache, cache_dir, load_plm, transformer_layers
+from newsrec.plm_cache import (PLMCache, build_cache, cache_dir, load_plm, num_finetune_layers, tokenize_news,
+                               transformer_layers)
 
 NEG = -1e4  # giá trị che (mask) an toàn cả khi chạy fp16
+
+
+def cuda_autocast_on():
+    try:
+        return torch.is_autocast_enabled("cuda")
+    except TypeError:  # torch cũ: không nhận tham số thiết bị
+        return torch.is_autocast_enabled()
 
 
 class AdditiveAttention(nn.Module):
@@ -80,29 +89,102 @@ class GloveTextEncoder(nn.Module):
 
 
 class PLMTextEncoder(nn.Module):
-    """Chạy `finetune_layers` tầng trên cùng của PLM trên hidden state đã cache, rồi gộp bằng attention."""
+    """Chạy các tầng PLM được fine-tune rồi gộp các token bằng attention.
 
-    def __init__(self, cache, out_dim, cfg, plm_layers=None):
+    Hai chế độ:
+      * cache  : `finetune_layers` tầng trên cùng chạy trên hidden state đã cache của các tầng dưới (plm_cache).
+      * token  : fine-tune MỌI tầng (finetune_layers = "all"). Không cần cache: chạy lớp embedding (giữ cố định)
+                 rồi toàn bộ các tầng transformer từ token của tin. Mỗi batch chỉ giữ tới độ dài thật dài nhất.
+
+    Cache vector lịch sử (`history_cache_refresh` > 0, ý tưởng SpeedyFeed, Xiao và cộng sự 2022): khi train, chỉ tin
+    ứng viên chạy qua PLM (có gradient); tin chỉ xuất hiện trong lịch sử lấy vector văn bản đã tính gần đây
+    (`vec_cache`, làm mới toàn bộ sau mỗi `history_cache_refresh` bước và cập nhật mỗi khi tin được tính lại).
+    Mỗi batch có ~55 tin lịch sử cho mỗi ứng viên nên cách này nhanh hơn nhiều lần, cho phép fine-tune mọi tầng
+    trên GPU nhỏ. Khi đánh giá, mọi tin luôn được tính mới.
+    """
+
+    def __init__(self, cache, out_dim, cfg, plm_layers=None, embeddings=None, tokens=None, hidden_size=None):
         super().__init__()
         self.cache = cache  # không phải nn.Module nên không nằm trong state_dict
-        hidden = cache.meta["hidden_size"] if cache else cfg["hidden_size"]
+        hidden = cache.meta["hidden_size"] if cache else (hidden_size or cfg["hidden_size"])
         self.layers = nn.ModuleList(plm_layers or [])
+        self.embeddings = embeddings
+        if embeddings is not None:
+            embeddings.requires_grad_(False)
+            for k, v in tokens.items():  # token của mọi tin; không lưu vào checkpoint (tạo lại từ dữ liệu)
+                self.register_buffer(f"tok_{k}", torch.as_tensor(v), persistent=False)
         if cfg.get("freeze"):  # ablation PLM đóng băng, dùng lại đúng cache của mô hình chính
             self.layers.requires_grad_(False)
         self.dropout = nn.Dropout(cfg.get("dropout", 0.1))
         self.attn = AdditiveAttention(hidden, cfg.get("attn_hidden", 200))
         self.out = nn.Linear(hidden, out_dim)
+        # Gradient checkpointing: không giữ activation của từng tầng, tính lại khi lan truyền ngược.
+        # Tốn thêm khoảng 1/3 thời gian của phần PLM nhưng giảm mạnh bộ nhớ khi văn bản dài và fine-tune nhiều tầng.
+        self.grad_checkpoint = cfg.get("grad_checkpoint", False)
+        self.refresh_every = cfg.get("history_cache_refresh", 0) or 0
+        self.out_dim = out_dim
+        self.vec_cache = None
 
-    def forward(self, ids):
+    @property
+    def num_news(self):
+        return len(self.tok_input_ids) if self.embeddings is not None else self.cache.mask.shape[0]
+
+    @torch.no_grad()
+    def refresh_cache(self, batch_size=512):
+        """Tính lại vector văn bản của mọi tin (chế độ eval, không gradient) vào vec_cache."""
         device = self.out.weight.device
-        h, mask = self.cache.lookup(ids, device)
+        if self.vec_cache is None:
+            self.vec_cache = torch.zeros(self.num_news, self.out_dim, device=device)
+        was_training = self.training
+        self.eval()
+        with torch.autocast("cuda", enabled=device.type == "cuda"):
+            for start in range(0, self.num_news, batch_size):
+                ids = torch.arange(start, min(start + batch_size, self.num_news), device=device)
+                self.vec_cache[ids] = self.encode(ids).float()
+        self.train(was_training)
+
+    def embed(self, ids):
+        mask = self.tok_attention_mask[ids]
+        length = max(int(mask.sum(1).max()), 1)  # bỏ phần đệm chung của cả batch
+        mask = mask[:, :length]
+        with torch.no_grad():
+            h = self.embeddings(input_ids=self.tok_input_ids[ids, :length].long(),
+                                token_type_ids=self.tok_token_type_ids[ids, :length].long())
+        return h, mask
+
+    def forward(self, ids, fresh=None):
+        """fresh: [N] bool, True = tính mới qua PLM. Mặc định (None) tính mới mọi tin."""
+        if fresh is None or self.vec_cache is None or bool(fresh.all()):
+            return self.encode(ids)
+        idx_f, idx_c = fresh.nonzero().squeeze(1), (~fresh).nonzero().squeeze(1)
+        vf = self.encode(ids[idx_f])
+        self.vec_cache[ids[idx_f]] = vf.detach().float()
+        vc = self.vec_cache[ids[idx_c]].to(vf.dtype)
+        return vf.new_zeros(len(ids), vf.shape[1]).index_put((idx_f,), vf).index_put((idx_c,), vc)
+
+    def encode(self, ids):
+        device = self.out.weight.device
+        if self.embeddings is not None:
+            h, mask = self.embed(ids.to(device))
+        else:
+            h, mask = self.cache.lookup(ids, device)
         h = h.float()
+        if h.is_cuda and cuda_autocast_on():
+            h = h.half()  # chạy fp16: activation lưu giữa các tầng (gradient checkpointing) chỉ tốn một nửa bộ nhớ
         mask = mask.clone()
         mask[:, 0] = True
         ext = (~mask)[:, None, None, :].to(h.dtype) * NEG
+
+        def run_layer(layer, x):
+            out = layer(x, attention_mask=ext)
+            return out[0] if isinstance(out, tuple) else out
+
         for layer in self.layers:
-            out = layer(h, attention_mask=ext)
-            h = out[0] if isinstance(out, tuple) else out
+            if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+                h = checkpoint(run_layer, layer, h, use_reentrant=False)
+            else:
+                h = run_layer(layer, h)
+            h = h.to(ext.dtype)
         return self.out(self.attn(self.dropout(h), mask)[0])
 
 
@@ -123,11 +205,11 @@ class NewsEncoder(nn.Module):
             self.entity = nn.Sequential(nn.Linear(entity_emb.shape[1], dim), nn.ReLU())
         self.view_attn = AdditiveAttention(dim, 100) if len(self.views) > 1 else None
 
-    def forward(self, ids):
+    def forward(self, ids, fresh=None):
         out = []
         for view in self.views:
             if view == "text":
-                out.append(self.text(ids))
+                out.append(self.text(ids, fresh) if fresh is not None else self.text(ids))
             elif view == "category":
                 out.append(self.cat(self.category[ids]))
             elif view == "subcategory":
@@ -242,8 +324,11 @@ class Popularity(nn.Module):
 
     WINDOWS = (1, 6, 24, 72)
 
-    def __init__(self, clicks, shows, hidden=64):
+    def __init__(self, clicks, shows, hidden=64, use_clicks=True):
         super().__init__()
+        # use_clicks=False: chỉ dùng số lần hiển thị. Tập test của MIND không có nhãn nên số click ở đó bằng 0;
+        # số lần hiển thị thì có đủ, nên đặc trưng giống nhau lúc train và lúc dự đoán test.
+        self.use_clicks = use_clicks
         zeros = np.zeros((clicks.shape[0], 1), dtype=np.int32)
         cum = lambda a: torch.as_tensor(np.hstack([zeros, a.cumsum(1, dtype=np.int32)]))  # noqa: E731
         self.register_buffer("cum_clicks", cum(clicks), persistent=False)
@@ -251,7 +336,7 @@ class Popularity(nn.Module):
         seen = shows > 0
         first = np.where(seen.any(1), seen.argmax(1), shows.shape[1])
         self.register_buffer("first_seen", torch.as_tensor(first, dtype=torch.long), persistent=False)
-        n_feat = 3 * len(self.WINDOWS) + 2
+        n_feat = (3 if use_clicks else 1) * len(self.WINDOWS) + 2
         self.mlp = nn.Sequential(nn.Linear(n_feat, hidden), nn.ReLU(), nn.Linear(hidden, 1))
 
     def features(self, ids, time):  # ids [B, C], time [B]
@@ -259,9 +344,12 @@ class Popularity(nn.Module):
         feats = []
         for w in self.WINDOWS:
             lo = (t - w).clamp(min=0)
-            c = (self.cum_clicks[ids, t] - self.cum_clicks[ids, lo]).float()
             s = (self.cum_shows[ids, t] - self.cum_shows[ids, lo]).float()
-            feats += [torch.log1p(c), torch.log1p(s), (c + 0.1) / (s + 10.0) * 10]
+            if self.use_clicks:
+                c = (self.cum_clicks[ids, t] - self.cum_clicks[ids, lo]).float()
+                feats += [torch.log1p(c), torch.log1p(s), (c + 0.1) / (s + 10.0) * 10]
+            else:
+                feats.append(torch.log1p(s))
         first = self.first_seen[ids]
         age = (t - first).clamp(min=0).float()
         feats += [torch.log1p(age) / 5, (first >= t).float()]  # tin chưa từng hiển thị trước t
@@ -279,23 +367,35 @@ class CoClick(nn.Module):
     tức "người đọc những tin bạn đã đọc cũng hay đọc tin này". Tin mới chưa có ai đọc thì điểm 0, khi đó
     phần nội dung (news encoder) gánh việc gợi ý. Một lớp tuyến tính nhỏ học cách cộng điểm này vào
     điểm nội dung; khởi tạo 0 nên lúc đầu không làm thay đổi mô hình.
+
+    Đồ thị có một ảnh chụp cho mỗi ngày; lượt hiển thị lúc `time` (giờ) dùng ảnh chụp của ngày đó, chỉ chứa
+    click của các ngày trước, nên không thấy được nhãn của chính nó. Sau ngày cuối của train là ảnh chụp cuối.
     """
 
-    def __init__(self, neighbors, weights):
+    def __init__(self, neighbors, weights, first_day=0):
         super().__init__()
+        neighbors, weights = np.asarray(neighbors), np.asarray(weights)
+        if neighbors.ndim == 2:  # một đồ thị duy nhất
+            neighbors, weights = neighbors[None], weights[None]
         self.register_buffer("neighbors", torch.as_tensor(neighbors, dtype=torch.long), persistent=False)
         self.register_buffer("weights", torch.as_tensor(weights, dtype=torch.float32), persistent=False)
+        self.first_day = first_day
         self.proj = nn.Linear(2, 1)
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
-    def raw(self, cand_ids, hist_ids):  # [B, C], [B, H] -> [B, C]
-        nb = self.neighbors[cand_ids]                                         # [B, C, K]
-        hit = (nb.unsqueeze(-1) == hist_ids[:, None, None, :]) & (hist_ids != 0)[:, None, None, :]
-        return (self.weights[cand_ids] * hit.any(-1)).sum(-1)
+    def snapshot(self, time):  # [B] giờ -> [B] chỉ số ảnh chụp
+        day = torch.div(time.long(), 24, rounding_mode="floor") - self.first_day
+        return day.clamp(0, self.neighbors.shape[0] - 1)
 
-    def forward(self, cand_ids, hist_ids):
-        s = self.raw(cand_ids, hist_ids)
+    def raw(self, cand_ids, hist_ids, time):  # [B, C], [B, H], [B] -> [B, C]
+        snap = self.snapshot(time)[:, None]
+        nb = self.neighbors[snap, cand_ids]                                   # [B, C, K]
+        hit = (nb.unsqueeze(-1) == hist_ids[:, None, None, :]) & (hist_ids != 0)[:, None, None, :]
+        return (self.weights[snap, cand_ids] * hit.any(-1)).sum(-1)
+
+    def forward(self, cand_ids, hist_ids, time):
+        s = self.raw(cand_ids, hist_ids, time)
         return self.proj(torch.stack([torch.log1p(s), (s > 0).float()], dim=-1)).squeeze(-1)
 
 
@@ -337,29 +437,48 @@ class NewsRecModel(nn.Module):
             text = GloveTextEncoder(data.news["title"], data.info["vocab_size"], dim, m["glove"], data.glove)
         elif with_text and m["text_encoder"] == "plm":
             plm = m["plm"]
-            layers = None
-            if plm.get("finetune_layers", 0) > 0:
+            layers, extra = None, {}
+            if plm.get("finetune_layers", 0) == "all" or plm.get("finetune_layers", 0) > 0:
                 full = load_plm(plm["name"])
-                layers = list(transformer_layers(full))[-plm["finetune_layers"]:]
-            text = PLMTextEncoder(plm_cache, dim, plm, layers)
+                all_layers = list(transformer_layers(full))
+                layers = all_layers[-num_finetune_layers(plm["finetune_layers"], len(all_layers)):]
+                if plm["finetune_layers"] == "all":  # chạy từ token, không dùng cache
+                    extra = {"embeddings": full.embeddings, "tokens": tokenize_news(data, plm),
+                             "hidden_size": full.config.hidden_size}
+            text = PLMTextEncoder(plm_cache, dim, plm, layers, **extra)
         elif with_text:
             raise ValueError(f"text_encoder không hợp lệ: {m['text_encoder']}")
         views = m["views"] if with_text else [v for v in m["views"] if v != "text"]
         self.news_encoder = NewsEncoder(text, data.news, data.entity_emb, dim, views) if with_text else None
         self.user_encoder = UserEncoder(m["user_encoder"], dim, m["user"], m["max_history"])
-        self.popularity = Popularity(*data.popularity) if m.get("popularity") else None
+        source = m.get("popularity_source", "clicks")
+        if source not in ("clicks", "shows"):
+            raise ValueError(f"popularity_source không hợp lệ: {source}")
+        self.popularity = Popularity(*data.popularity, use_clicks=source == "clicks") if m.get("popularity") else None
         self.gate = nn.Linear(dim + 1, 1) if self.popularity is not None else None
         self.coclick = None
         if m.get("cf"):
             if data.cf is None:
-                raise ValueError("Thiếu cf.npz: chạy lại python -m newsrec.preprocess để xây đồ thị đồng-click")
+                raise ValueError("Thiếu cf.npz hoặc cf.npz bản cũ (rò rỉ nhãn): chạy lại python -m newsrec.preprocess "
+                                 "để xây đồ thị đồng-click theo ngày")
             self.coclick = CoClick(*data.cf)
         self.recent_sim = RecentSimilarity(m["recent_sim"]) if m.get("recent_sim") else None
 
     # --- news
-    def encode_news(self, ids):
-        """Encode các tin (loại trùng trong batch để đỡ tốn tính toán)."""
+    def history_cache(self):
+        """Text encoder PLM có bật cache vector lịch sử (None nếu không)."""
+        text = getattr(self.news_encoder, "text", None) if self.news_encoder is not None else None
+        return text if isinstance(text, PLMTextEncoder) and text.refresh_every > 0 else None
+
+    def encode_news(self, ids, fresh_ids=None):
+        """Encode các tin (loại trùng trong batch để đỡ tốn tính toán).
+
+        fresh_ids: khi train với cache vector lịch sử, chỉ các tin này (ứng viên) chạy qua PLM.
+        """
         uniq, inv = torch.unique(ids, return_inverse=True)
+        cache = self.history_cache()
+        if fresh_ids is not None and cache is not None and cache.vec_cache is not None and self.training:
+            return self.news_encoder(uniq, torch.isin(uniq, fresh_ids))[inv]
         return self.news_encoder(uniq)[inv]
 
     # --- chấm điểm khi đã có vector tin
@@ -376,7 +495,7 @@ class NewsRecModel(nn.Module):
             content = torch.einsum("bd,bcd->bc", user, cand_vecs)
         scores = content.float()
         if self.coclick is not None:  # phần cá nhân hoá = nội dung + lọc cộng tác
-            scores = scores + self.coclick(cand_ids, hist_ids)
+            scores = scores + self.coclick(cand_ids, hist_ids, time)
         if self.recent_sim is not None:
             scores = scores + self.recent_sim(hist_vecs, hist_ids, cand_vecs)
         if self.popularity is not None:
@@ -393,7 +512,7 @@ class NewsRecModel(nn.Module):
     def forward(self, batch):
         hist, cands = batch["history"], batch["candidates"]
         B, H = hist.shape
-        vecs = self.encode_news(torch.cat([hist.reshape(-1), cands.reshape(-1)]))
+        vecs = self.encode_news(torch.cat([hist.reshape(-1), cands.reshape(-1)]), cands.reshape(-1))
         hist_vecs, cand_vecs = vecs[: B * H].view(B, H, -1), vecs[B * H :].view(B, cands.shape[1], -1)
         out = self.score_vectors(hist_vecs, hist, cand_vecs, cands, batch["time"])
         out["hist_vecs"] = hist_vecs
@@ -403,7 +522,7 @@ class NewsRecModel(nn.Module):
 def build_model(cfg, data, with_text=True):
     cache = None
     m = cfg["model"]
-    if with_text and m["text_encoder"] == "plm" and "text" in m["views"]:
+    if with_text and m["text_encoder"] == "plm" and "text" in m["views"] and m["plm"].get("finetune_layers") != "all":
         directory = cache_dir(data.dir, m["plm"])
         if not (directory / "meta.json").exists():  # ví dụ ablation chỉ dùng tiêu đề cần cache riêng
             build_cache(data, m["plm"], "cuda" if torch.cuda.is_available() else "cpu")

@@ -29,7 +29,7 @@ cuối cùng: ensemble nhiều loại mô hình, trọng số chọn bằng cros
 | Nhiều view: văn bản, chuyên mục, chuyên mục con, entity | NAML, DKN | L9 |
 | User encoder đa sở thích, chấm theo từng ứng viên | MINER (hạng 4 leaderboard, AUC 72.75) | L9 |
 | Embedding vị trí trong lịch sử (sở thích ngắn hạn) | LSTUR, SASRec | L6, L9 |
-| Lọc cộng tác item-based: tin hay được đọc cùng nhau trong tập train | item-based CF | L2 |
+| Lọc cộng tác item-based: tin hay được đọc cùng nhau trong tập train (ảnh chụp theo ngày, không rò rỉ nhãn) | item-based CF | L2 |
 | Độ giống với các tin vừa đọc, hệ số có dấu: kiểm chứng người đọc muốn đọc tiếp chủ đề hay muốn đổi chủ đề | [Wu et al., SIGIR 2022](https://arxiv.org/abs/2108.08984) | L9 |
 | Độ phổ biến và độ mới, chỉ dùng dữ liệu **trước** thời điểm impression | PP-Rec, hybrid có trọng số | L7 |
 | Học tương phản trên lịch sử đọc (mask, crop, reorder) | CL4SRec | L10 |
@@ -52,6 +52,9 @@ Ablation cũng chạy trên MIND-small. Chỉ cấu hình thắng chạy trên M
   mức cải thiện có ý nghĩa thống kê không.
 - Đặc trưng popularity chỉ đếm click và hiển thị ở các giờ **trước** giờ của impression, nên không dùng
   thông tin tương lai. Test `test_popularity_has_no_future_leakage` kiểm tra điều này.
+- Đồ thị đồng-click của lọc cộng tác có **một ảnh chụp cho mỗi ngày**: impression ngày d chỉ dùng lịch sử và
+  click train của các ngày trước d, nên click của chính impression đó (nhãn) không lọt vào đặc trưng CF. Dev,
+  test và demo dùng ảnh chụp cuối. Test `test_coclick_snapshot_has_no_label_leakage` kiểm tra điều này.
 
 Mốc cần vượt (slide L9, MIND-large test): NRMS AUC 67.76, MRR 33.05, nDCG@5 35.94, nDCG@10 41.63.
 
@@ -94,6 +97,19 @@ thư mục khác, `model.plm.cache_device=mmap` nếu thiếu RAM.
 
 Mỗi run nằm trong `runs/<tên>_seed<seed>/`: `config.yaml`, `best.pt`, `metrics.json`, `dev_scores.npy`,
 `news_vecs.npy`. Huấn luyện tự lưu `last.pt` khi chạm `train.time_limit_hours`; chạy lại cùng lệnh để tiếp tục.
+
+**Bản cuối v3 trên Kaggle** ([notebooks/kaggle_v3.ipynb](notebooks/kaggle_v3.ipynb), cấu hình
+[configs/v3.yaml](configs/v3.yaml)): fine-tune mọi tầng PLM (bge-base và E5-base-v2), lịch sử 100 tin, 64 token, cache vector
+lịch sử kiểu SpeedyFeed để vừa sức GPU T4. Mỗi run kèm điểm tập test; các run được gộp thành ensemble. Notebook chạy được qua
+nhiều phiên 9 giờ: checkpoint được đồng bộ lên một kho dataset riêng tư trên HuggingFace, mỗi phiên chạy lại là tiếp tục.
+Dev chia theo thời gian: nửa đầu để chọn checkpoint và trọng số ensemble, mọi con số báo cáo tính trên nửa sau.
+
+```bash
+python -m newsrec.experiments v3 --only v3_bge --seeds 42      # chạy lại cùng lệnh để tiếp tục sau khi dừng
+python -m newsrec.experiments v3 --only v3_e5 --seeds 42
+python -m newsrec.analysis ensemble runs/v3_bge_seed42 runs/v3_e5_seed42 --name v3_ens --tune --test
+python -m newsrec.analysis bootstrap runs/v3_ens runs/full_seed42   # so với run đầu (chỉ cần dữ liệu dev)
+```
 
 **Phân tích:**
 

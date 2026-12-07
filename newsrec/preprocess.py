@@ -8,7 +8,8 @@ Kết quả ghi vào một thư mục (mặc định data/processed/mind_large):
   glove.npy              (tuỳ chọn) word embedding khởi tạo cho GloVe
   behaviors_<split>.npz  impression dạng CSR: hist_ptr/hist, cand_ptr/cand/label, user, time
   popularity.npz         số click / số lần hiển thị của mỗi tin theo từng giờ
-  cf.npz                 đồ thị đồng-click (chỉ từ tập train): 20 tin hàng xóm và trọng số cho mỗi tin
+  cf.npz                 đồ thị đồng-click (chỉ từ tập train), một ảnh chụp cho mỗi ngày: 20 tin hàng xóm và
+                         trọng số cho mỗi tin, chỉ dùng click của các ngày trước đó
 
 Chỉ số tin 0 là padding. User chỉ số 0 là user không xuất hiện trong tập train.
 Thời gian được quy về số giờ kể từ 0h ngày đầu tiên của dữ liệu.
@@ -25,7 +26,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from newsrec.mind import parse_entities, read_behaviors, read_entity_embeddings, read_news, tokenize
+from newsrec.mind import (TIME_FORMAT, iter_behaviors_raw, parse_entities, read_behavior_users_times,
+                          read_entity_embeddings, read_news, tokenize)
 
 PAD, UNK = 0, 1
 SPLITS = ("train", "dev", "test")
@@ -57,6 +59,40 @@ def flatten(lists, index=None, dtype=np.int32):
     return ptr, np.fromiter(items, dtype=dtype, count=int(ptr[-1]))
 
 
+def behavior_arrays(path, news_index, user_index, base, chunksize=200_000):
+    """Đọc behaviors.tsv thành các mảng CSR (impression_id, user, time, hist_ptr/hist, cand_ptr/cand/label).
+
+    Xử lý theo từng khúc và đổi ngay sang số, nên RAM chỉ cỡ vài GB kể cả với tập train/test của MIND-large.
+    Ứng viên dạng "N123-1" (có nhãn) hoặc "N123" (tập test, nhãn -1).
+    """
+    parts = {k: [] for k in ("impression_id", "user", "time", "hist_len", "hist", "cand_len", "cand", "label")}
+    for chunk in iter_behaviors_raw(path, chunksize):
+        hist = chunk["history"].str.split()
+        parts["hist_len"].append(hist.str.len().to_numpy(np.int64))
+        parts["hist"].append(np.fromiter((news_index[x] for h in hist for x in h), np.int32))
+        toks = chunk["impressions"].str.split()
+        parts["cand_len"].append(toks.str.len().to_numpy(np.int64))
+        flat = [t for ts in toks for t in ts]
+        labelled = [len(t) > 2 and t[-2] == "-" for t in flat]
+        parts["cand"].append(np.fromiter((news_index[t[:-2] if l else t] for t, l in zip(flat, labelled)), np.int32,
+                                         count=len(flat)))
+        parts["label"].append(np.fromiter((int(t[-1]) if l else -1 for t, l in zip(flat, labelled)), np.int8,
+                                          count=len(flat)))
+        del flat, labelled, toks, hist
+        time = pd.to_datetime(chunk["time"], format=TIME_FORMAT)
+        parts["time"].append(((time - base) / pd.Timedelta(hours=1)).astype(np.int32).to_numpy())
+        parts["user"].append(np.fromiter((user_index.get(u, 0) for u in chunk["user_id"]), np.int32, count=len(chunk)))
+        parts["impression_id"].append(chunk["impression_id"].astype(np.int64).to_numpy())
+    cat = {k: np.concatenate(v) for k, v in parts.items()}
+
+    def ptr(lengths):
+        return np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+
+    return dict(impression_id=cat["impression_id"], user=cat["user"].astype(np.int32), time=cat["time"].astype(np.int32),
+                hist_ptr=ptr(cat["hist_len"]), hist=cat["hist"].astype(np.int32),
+                cand_ptr=ptr(cat["cand_len"]), cand=cat["cand"].astype(np.int32), label=cat["label"].astype(np.int8))
+
+
 def load_glove(path, vocab, dim=300, seed=0):
     rng = np.random.default_rng(seed)
     matrix = rng.normal(0, 0.1, (len(vocab), dim)).astype(np.float32)
@@ -75,51 +111,73 @@ def load_glove(path, vocab, dim=300, seed=0):
     return matrix
 
 
-def user_sequences(users, hours, hist_ptr, hist, cand_ptr, cand, label):
-    """Chuỗi đọc của mỗi user trong một tập: lịch sử (lấy ở lượt hiển thị đầu tiên) + các tin được click, theo thời gian."""
+def user_sequences(users, hours, hist_ptr, hist, cand_ptr, cand, label, return_hours=False):
+    """Chuỗi đọc của mỗi user trong một tập: lịch sử (lấy ở lượt hiển thị đầu tiên) + các tin được click, theo thời gian.
+    return_hours=True: trả thêm giờ của từng tin trong chuỗi (-1 cho tin trong lịch sử, vì đọc trước cả tập)."""
     order = np.lexsort((hours, users))
     first = order[np.r_[True, users[order][1:] != users[order][:-1]]]
     clicked_imp = np.repeat(np.arange(len(users)), np.diff(cand_ptr))[label == 1]
     clicked = cand[label == 1]
     by_user = {}
     for k in np.argsort(hours[clicked_imp], kind="stable"):
-        by_user.setdefault(int(users[clicked_imp[k]]), []).append(int(clicked[k]))
-    seqs = []
+        by_user.setdefault(int(users[clicked_imp[k]]), []).append((int(clicked[k]), int(hours[clicked_imp[k]])))
+    seqs, seq_hours = [], []
     for i in first:
         h = hist[hist_ptr[i] : hist_ptr[i + 1]]
-        seqs.append(np.concatenate([h, np.asarray(by_user.get(int(users[i]), []), dtype=h.dtype)]))
-    return seqs
+        later = by_user.get(int(users[i]), [])
+        seqs.append(np.concatenate([h, np.asarray([n for n, _ in later], dtype=h.dtype)]))
+        seq_hours.append(np.concatenate([np.full(len(h), -1, np.int32), np.asarray([t for _, t in later], np.int32)]))
+    return (seqs, seq_hours) if return_hours else seqs
 
 
 def build_coclick(seqs, num_news, window=3, top_k=20):
     """Đồ thị đồng-click cho lọc cộng tác item-based (slide L2): hai tin là "hàng xóm" nếu hay được cùng
     một người đọc cách nhau không quá `window` tin. Trọng số = số lần đồng-click / sqrt(n_a * n_b) (kiểu cosine).
     Trả về (neighbors [num_news, top_k], weights [num_news, top_k]); hàng 0 và chỗ trống là 0."""
+    avail = [np.zeros(len(s), np.int32) for s in seqs]
+    neighbors, weights = build_coclick_snapshots(seqs, avail, 1, num_news, window, top_k)
+    return neighbors[0], weights[0]
+
+
+def build_coclick_snapshots(seqs, avail, num_snapshots, num_news, window=3, top_k=20):
+    """Đồ thị đồng-click theo từng ảnh chụp: ảnh chụp k chỉ dùng các lần đọc có avail <= k.
+
+    Một lượt hiển thị chỉ được dùng ảnh chụp xây từ dữ liệu có trước nó, nên click của chính lượt đó
+    (nhãn) và click của người khác về sau không lọt vào đặc trưng CF. Kết quả giống hệt việc gọi
+    build_coclick trên chuỗi đã cắt bỏ các tin có avail > k, nhưng chỉ phải gom cặp một lần.
+    Trả về (neighbors, weights) dạng [num_snapshots, num_news, top_k]."""
     lengths = np.array([len(s) for s in seqs], dtype=np.int64)
     seq = np.concatenate(seqs).astype(np.int64) if len(seqs) else np.zeros(0, np.int64)
+    av = np.concatenate(avail).astype(np.int32) if len(avail) else np.zeros(0, np.int32)
     owner = np.repeat(np.arange(len(seqs)), lengths)
-    a_all, b_all = [], []
+    a_all, b_all, t_all = [], [], []
     for d in range(1, window + 1):
         same = owner[:-d] == owner[d:]
         a, b = seq[:-d][same], seq[d:][same]
+        t = np.maximum(av[:-d][same], av[d:][same])  # cặp chỉ có khi cả hai lần đọc đã xảy ra
         keep = a != b
         a_all += [a[keep], b[keep]]
         b_all += [b[keep], a[keep]]
-    neighbors = np.zeros((num_news, top_k), dtype=np.int32)
-    weights = np.zeros((num_news, top_k), dtype=np.float32)
+        t_all += [t[keep], t[keep]]
+    neighbors = np.zeros((num_snapshots, num_news, top_k), dtype=np.int32)
+    weights = np.zeros((num_snapshots, num_news, top_k), dtype=np.float32)
     if not a_all or sum(len(x) for x in a_all) == 0:
         return neighbors, weights
-    keys, counts = np.unique(np.concatenate(a_all) * num_news + np.concatenate(b_all), return_counts=True)
-    a, b = keys // num_news, keys % num_news
-    n = np.bincount(seq, minlength=num_news).astype(np.float64)
-    w = counts / np.sqrt(n[a] * n[b])
-    order = np.lexsort((-w, a))
-    a, b, w = a[order], b[order], w[order]
-    start = np.searchsorted(a, np.arange(num_news))
-    rank = np.arange(len(a)) - start[a]
-    keep = rank < top_k
-    neighbors[a[keep], rank[keep]] = b[keep]
-    weights[a[keep], rank[keep]] = w[keep]
+    keys, inverse = np.unique(np.concatenate(a_all) * num_news + np.concatenate(b_all), return_inverse=True)
+    t = np.concatenate(t_all)
+    for k in range(num_snapshots):
+        counts = np.bincount(inverse.ravel()[t <= k], minlength=len(keys))
+        present = counts > 0
+        a, b, c = keys[present] // num_news, keys[present] % num_news, counts[present]
+        n = np.bincount(seq[av <= k], minlength=num_news).astype(np.float64)
+        w = c / np.sqrt(n[a] * n[b])
+        order = np.lexsort((-w, a))
+        a, b, w = a[order], b[order], w[order]
+        start = np.searchsorted(a, np.arange(num_news))
+        rank = np.arange(len(a)) - start[a]
+        keep = rank < top_k
+        neighbors[k, a[keep], rank[keep]] = b[keep]
+        weights[k, a[keep], rank[keep]] = w[keep]
     return neighbors, weights
 
 
@@ -168,41 +226,46 @@ def build(split_dirs, out_dir, max_title_len=30, min_word_freq=1, max_entities=8
         np.save(out / "glove.npy", load_glove(glove_path, vocab))
 
     # ---- hành vi ----
-    behaviors = {s: read_behaviors(d / "behaviors.tsv") for s, d in split_dirs.items()}
-    base = min(df["time"].min() for df in behaviors.values()).normalize()
-    user_index = {u: i for i, u in enumerate(behaviors["train"]["user_id"].unique(), start=1)}
-    num_hours = 1 + max(int((df["time"].max() - base) / pd.Timedelta(hours=1)) for df in behaviors.values())
+    # Lượt quét đầu chỉ đọc user và thời gian (nhẹ) để có mốc thời gian chung và bảng user; sau đó mỗi tập được
+    # đọc riêng theo từng khúc rồi giải phóng, để MIND-large kèm tập test vừa RAM ~30 GB.
+    users_times = {s: read_behavior_users_times(d / "behaviors.tsv") for s, d in split_dirs.items()}
+    base = min(df["time"].min() for df in users_times.values()).normalize()
+    user_index = {u: i for i, u in enumerate(users_times["train"]["user_id"].unique(), start=1)}
+    num_hours = 1 + max(int((df["time"].max() - base) / pd.Timedelta(hours=1)) for df in users_times.values())
+    num_users = {s: int(df["user_id"].nunique()) for s, df in users_times.items()}
+    del users_times
     clicks = np.zeros((len(news_index) + 1, num_hours), dtype=np.int32)
     shows = np.zeros_like(clicks)
 
     stats = {}
-    for split, df in behaviors.items():
-        hist_ptr, hist = flatten(df["history"].tolist(), news_index)
-        cand_ptr, cand = flatten(df["candidates"].tolist(), news_index)
-        _, label = flatten(df["labels"].tolist(), dtype=np.int8)
-        hours = ((df["time"] - base) / pd.Timedelta(hours=1)).astype(np.int32).to_numpy()
-        users = np.array([user_index.get(u, 0) for u in df["user_id"]], dtype=np.int32)
-        np.savez(
-            out / f"behaviors_{split}.npz",
-            impression_id=df["impression_id"].to_numpy(), user=users, time=hours,
-            hist_ptr=hist_ptr, hist=hist, cand_ptr=cand_ptr, cand=cand, label=label,
-        )
+    for split, d in split_dirs.items():
+        arr = behavior_arrays(d / "behaviors.tsv", news_index, user_index, base)
+        np.savez(out / f"behaviors_{split}.npz", **arr)
+        hours, cand, cand_ptr, label = arr["time"], arr["cand"], arr["cand_ptr"], arr["label"]
         cell = cand.astype(np.int64) * num_hours + np.repeat(hours, np.diff(cand_ptr))
         shows += np.bincount(cell, minlength=shows.size).reshape(shows.shape).astype(np.int32)
         clicked = label == 1  # tập test không có nhãn nên chỉ góp vào số lần hiển thị
         clicks += np.bincount(cell[clicked], minlength=clicks.size).reshape(clicks.shape).astype(np.int32)
+        del cell
         stats[split] = {
-            "impressions": len(df), "users": int(df["user_id"].nunique()),
+            "impressions": len(arr["impression_id"]), "users": num_users[split],
             "candidates": int(len(cand)), "clicks": int(clicked.sum()),
             "hours": [int(hours.min()), int(hours.max())],
         }
-        print(f"{split}: {stats[split]}")
+        print(f"{split}: {stats[split]}", flush=True)
         if split == "train":  # đồ thị đồng-click chỉ xây từ tập train để không rò rỉ dữ liệu dev
-            train_seqs = user_sequences(users, hours, hist_ptr, hist, cand_ptr, cand, label)
+            train_seqs, train_hours = user_sequences(arr["user"], hours, arr["hist_ptr"], arr["hist"], cand_ptr, cand,
+                                                     label, return_hours=True)
+            first_day, last_day = int(hours.min()) // 24, int(hours.max()) // 24
+        del arr, hours, cand, cand_ptr, label, clicked
     np.savez_compressed(out / "popularity.npz", clicks=clicks, shows=shows)
-    cf_neighbors, cf_weights = build_coclick(train_seqs, len(news_index) + 1)
-    np.savez_compressed(out / "cf.npz", neighbors=cf_neighbors, weights=cf_weights)
-    print(f"đồ thị đồng-click: {int((cf_neighbors[:, 0] > 0).sum())} tin có hàng xóm")
+    # Ảnh chụp theo ngày: lượt hiển thị ngày d dùng ảnh chụp d - first_day, gồm lịch sử và các click train
+    # của những ngày TRƯỚC d. Ảnh chụp cuối (đủ mọi click train) dùng cho dev, test và demo.
+    avail = [np.where(h < 0, 0, h // 24 - first_day + 1) for h in train_hours]
+    cf_neighbors, cf_weights = build_coclick_snapshots(train_seqs, avail, last_day - first_day + 2, len(news_index) + 1)
+    np.savez_compressed(out / "cf.npz", neighbors=cf_neighbors, weights=cf_weights, first_day=first_day)
+    covered = ", ".join(str(int((nb[:, 0] > 0).sum())) for nb in cf_neighbors)
+    print(f"đồ thị đồng-click: {len(cf_neighbors)} ảnh chụp theo ngày, số tin có hàng xóm: {covered}")
 
     with open(out / "meta.pkl", "wb") as f:
         pickle.dump({
@@ -224,7 +287,7 @@ def build(split_dirs, out_dir, max_title_len=30, min_word_freq=1, max_entities=8
         "num_categories": len(categories) + 1, "num_subcategories": len(subcategories) + 1,
         "num_entities": len(entity_index) + 1, "entity_dim": entity_dim,
         "num_hours": num_hours, "base_time": str(base), "max_title_len": max_title_len,
-        "splits": list(behaviors), "glove": bool(glove_path), "stats": stats,
+        "splits": list(split_dirs), "glove": bool(glove_path), "stats": stats,
     }
     (out / "info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     return info

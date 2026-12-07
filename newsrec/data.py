@@ -82,12 +82,15 @@ class MindData:
 
     @cached_property
     def cf(self):
-        """(neighbors, weights) của đồ thị đồng-click, hoặc None nếu dữ liệu tiền xử lý từ bản cũ."""
+        """(neighbors, weights, first_day) của đồ thị đồng-click theo ngày ([ngày, tin, hàng xóm]), hoặc None nếu
+        chưa có hay là bản cũ chỉ có một đồ thị (xây cả từ click của chính lượt hiển thị nên rò rỉ nhãn)."""
         path = self.dir / "cf.npz"
         if not path.exists():
             return None
         with np.load(path) as f:
-            return f["neighbors"], f["weights"]
+            if "first_day" not in f.files:
+                return None
+            return f["neighbors"], f["weights"], int(f["first_day"])
 
     def has_split(self, name):
         return (self.dir / f"behaviors_{name}.npz").exists()

@@ -60,6 +60,37 @@ def subset_labels(beh, impressions):
     return np.concatenate([beh.labels(i) for i in impressions])
 
 
+SELECT_FRAC = 0.5  # phần đầu (theo thời gian) của dev dùng để chọn checkpoint/cấu hình, phần còn lại để báo cáo
+
+
+def split_dev(beh, select_frac=SELECT_FRAC):
+    """Chia dev theo thời gian: (impression để chọn, impression để báo cáo).
+
+    Dev của MIND là một ngày. Nửa đầu ngày dùng để chọn checkpoint, chọn cấu hình và chọn trọng số ensemble;
+    độ đo báo cáo chỉ tính trên nửa sau, nên con số báo cáo không bị "chọn trên chính tập đánh giá" và
+    mô phỏng việc dự đoán tương lai.
+    """
+    order = np.lexsort((np.arange(len(beh)), beh.time))  # theo giờ, cùng giờ thì theo thứ tự trong file
+    cut = int(round(len(beh) * select_frac))
+    return np.sort(order[:cut]), np.sort(order[cut:])
+
+
+def take_scores(beh, scores, impressions):
+    """Cắt điểm của các impression đã chọn từ mảng điểm phẳng của toàn bộ split."""
+    return np.concatenate([scores[beh.cand_ptr[i] : beh.cand_ptr[i + 1]] for i in impressions])
+
+
+def dev_report(dev, scores, select_frac=SELECT_FRAC):
+    """Độ đo để báo cáo từ điểm trên TOÀN BỘ dev: overall/overlap/unseen tính trên phần báo cáo (nửa sau),
+    kèm độ đo tổng thể trên phần chọn (`select`, dùng cho mọi bước chọn) và trên cả dev (`dev_full`)."""
+    sel, rep = split_dev(dev, select_frac)
+    report = metrics_report(dev, take_scores(dev, scores, rep), rep)
+    report["select"] = metrics_report(dev, take_scores(dev, scores, sel), sel)["overall"]
+    report["dev_full"] = metrics_report(dev, scores)["overall"]
+    report["protocol"] = f"dev chia theo thời gian: {select_frac:.0%} đầu để chọn, phần sau để báo cáo"
+    return report
+
+
 def metrics_report(beh, scores, impressions=None):
     """Độ đo tổng thể và theo nhóm user (giống bảng L9: overlap / unseen users)."""
     if impressions is None:
@@ -101,6 +132,9 @@ def print_report(title, report):
     print(f"{title}  [{report['num_impressions']} impression]")
     for group in ("overall", "overlap", "unseen"):
         print(f"  {group:<8} {format_metrics(report[group])}")
+    for group in ("select", "dev_full"):
+        if group in report:
+            print(f"  {group:<8} {format_metrics(report[group])}")
 
 
 def main():
@@ -123,13 +157,19 @@ def main():
     vecs = news_vectors(model, data.info["num_news"], device=args.device)
     dev = data.split("dev")
     scores = score_impressions(model, dev, vecs, np.arange(len(dev)), cfg["model"]["max_history"], cfg["eval"]["batch_size"])
-    report = metrics_report(dev, scores)
-    print_report("dev", report)
+    report = dev_report(dev, scores)
+    print_report("dev (phần báo cáo)", report)
     save_run(run, cfg["name"], cfg.get("method", cfg["name"]), report, scores)
     if args.test and data.has_split("test"):
-        test = data.split("test")
-        write_prediction(test, score_impressions(model, test, vecs, np.arange(len(test)), cfg["model"]["max_history"],
-                                                 cfg["eval"]["batch_size"]), run / "prediction")
+        predict_test(model, data, vecs, cfg, run)
+
+
+def predict_test(model, data, vecs, cfg, run):
+    """Điểm tập test (test_scores.npy, để ensemble) và file nộp leaderboard prediction.zip."""
+    test = data.split("test")
+    scores = score_impressions(model, test, vecs, np.arange(len(test)), cfg["model"]["max_history"], cfg["eval"]["batch_size"])
+    np.save(Path(run) / "test_scores.npy", scores.astype(np.float32))
+    write_prediction(test, scores, Path(run) / "prediction")
 
 
 if __name__ == "__main__":

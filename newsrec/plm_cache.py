@@ -5,6 +5,9 @@ Fine-tune toàn bộ PLM trên MIND-large (khoảng 3,4 triệu click, mỗi m�
 rồi lưu lại output, và khi huấn luyện chỉ fine-tune `finetune_layers` tầng trên cùng.
 Với finetune_layers = 0, PLM được đóng băng hoàn toàn.
 
+Với finetune_layers = "all" không cần cache: mô hình chạy toàn bộ PLM từ token (xem tokenize_news),
+lớp embedding giữ cố định.
+
 Kích thước cache = số tin × max_len × hidden × 2 byte. Với PLM 768 chiều, max_len 48:
 MIND-large (161k tin) khoảng 12 GB, MIND-small (65k tin) khoảng 5 GB. Đặt biến môi trường
 NEWSREC_PLM_CACHE để lưu cache ra thư mục khác (ví dụ ổ tạm của Kaggle, không tính vào 20 GB output);
@@ -41,6 +44,12 @@ def load_plm(name, **kwargs):
     return AutoModel.from_pretrained(name, attn_implementation="eager", **kwargs)
 
 
+def num_finetune_layers(value, num_layers):
+    """finetune_layers trong config: số tầng trên cùng được fine-tune, hoặc "all" = mọi tầng transformer
+    (cache khi đó là đầu ra của lớp embedding, lớp embedding giữ cố định)."""
+    return num_layers if value == "all" else int(value)
+
+
 def transformer_layers(model):
     """Danh sách các tầng transformer của mô hình kiểu BERT/RoBERTa (MiniLM, BERT, RoBERTa...)."""
     if hasattr(model, "encoder") and hasattr(model.encoder, "layer"):
@@ -48,36 +57,63 @@ def transformer_layers(model):
     raise ValueError("Chỉ hỗ trợ PLM kiểu BERT/RoBERTa (có model.encoder.layer)")
 
 
-@torch.no_grad()
-def build_cache(data, plm_cfg, device="cpu", batch_size=256):
+def tokenize_news(data, plm_cfg):
+    """Token của mọi tin (tiêu đề, kèm tóm tắt nếu fields = title_abstract), cắt/đệm về max_len.
+
+    Trả về dict input_ids, token_type_ids (int32) và attention_mask (bool), hàng 0 là tin padding (toàn 0).
+    Kết quả được lưu cạnh cache PLM (tokens.npz) để các lần sau không phải tokenize lại.
+    """
     from transformers import AutoTokenizer
 
     cfg = {**DEFAULTS, **plm_cfg}
+    path = cache_dir(data.dir, cfg).with_name(cache_dir(data.dir, cfg).name.rsplit("_top", 1)[0] + "_tokens.npz")
+    if path.exists():
+        with np.load(path) as f:
+            return {k: f[k] for k in f.files}
+    tokenizer = AutoTokenizer.from_pretrained(cfg["name"])
+    titles, abstracts = data.meta["title"], data.meta["abstract"]
+    n, L = len(titles), cfg["max_len"]
+    out = {"input_ids": np.zeros((n, L), np.int32), "token_type_ids": np.zeros((n, L), np.int32),
+           "attention_mask": np.zeros((n, L), bool)}
+    for start in tqdm(range(1, n, 4096), desc="tokenize"):  # chỉ số 0 là tin padding, giữ toàn 0
+        idx = range(start, min(start + 4096, n))
+        pair = [abstracts[i] for i in idx] if cfg["fields"] == "title_abstract" else None
+        enc = tokenizer([titles[i] for i in idx], pair, max_length=L, truncation=True, padding="max_length",
+                        return_tensors="np")
+        out["input_ids"][idx.start : idx.stop] = enc["input_ids"]
+        if "token_type_ids" in enc:
+            out["token_type_ids"][idx.start : idx.stop] = enc["token_type_ids"]
+        out["attention_mask"][idx.start : idx.stop] = enc["attention_mask"].astype(bool)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp.npz")  # hai tiến trình cùng tạo thì không đè file tạm của nhau
+    np.savez(tmp, **out)
+    tmp.replace(path)
+    return out
+
+
+@torch.no_grad()
+def build_cache(data, plm_cfg, device="cpu", batch_size=256):
+    cfg = {**DEFAULTS, **plm_cfg}
     out = cache_dir(data.dir, cfg)
     out.mkdir(parents=True, exist_ok=True)
-    tokenizer = AutoTokenizer.from_pretrained(cfg["name"])
     model = load_plm(cfg["name"]).to(device).eval()
     num_layers = len(transformer_layers(model))
-    keep = cfg["finetune_layers"]
+    keep = num_finetune_layers(cfg["finetune_layers"], num_layers)
     if not 0 <= keep <= num_layers:
         raise ValueError(f"finetune_layers phải trong [0, {num_layers}]")
 
-    titles, abstracts = data.meta["title"], data.meta["abstract"]
-    n, L, H = len(titles), cfg["max_len"], model.config.hidden_size
+    tokens = tokenize_news(data, cfg)
+    n, L, H = len(tokens["input_ids"]), cfg["max_len"], model.config.hidden_size
     states = np.lib.format.open_memmap(out / "states.npy", mode="w+", dtype=np.float16, shape=(n, L, H))
-    mask = np.zeros((n, L), dtype=bool)
     use_amp = device.startswith("cuda")
     for start in tqdm(range(1, n, batch_size), desc="PLM cache"):  # chỉ số 0 là tin padding, giữ toàn 0
-        idx = range(start, min(start + batch_size, n))
-        pair = [abstracts[i] for i in idx] if cfg["fields"] == "title_abstract" else None
-        enc = tokenizer([titles[i] for i in idx], pair, max_length=L, truncation=True,
-                        padding="max_length", return_tensors="pt").to(device)
+        sl = slice(start, min(start + batch_size, n))
+        enc = {k: torch.from_numpy(v[sl].astype(np.int64)).to(device) for k, v in tokens.items()}
         with torch.autocast("cuda", enabled=use_amp):
             hidden = model(**enc, output_hidden_states=True).hidden_states[num_layers - keep]
-        states[idx.start : idx.stop] = hidden.float().cpu().numpy().astype(np.float16)
-        mask[idx.start : idx.stop] = enc["attention_mask"].bool().cpu().numpy()
+        states[sl] = hidden.float().cpu().numpy().astype(np.float16)
     states.flush()
-    np.save(out / "mask.npy", mask)
+    np.save(out / "mask.npy", tokens["attention_mask"])
     (out / "meta.json").write_text(json.dumps({**cfg, "hidden_size": H, "num_layers": num_layers}, indent=2), encoding="utf-8")
     print(f"Đã lưu cache {states.shape} vào {out}")
     return out
@@ -123,7 +159,8 @@ def main():
     parser.add_argument("--model", default=DEFAULTS["name"])
     parser.add_argument("--fields", default=DEFAULTS["fields"], choices=["title", "title_abstract"])
     parser.add_argument("--max-len", type=int, default=DEFAULTS["max_len"])
-    parser.add_argument("--finetune-layers", type=int, default=DEFAULTS["finetune_layers"])
+    parser.add_argument("--finetune-layers", type=lambda v: v if v == "all" else int(v), default=DEFAULTS["finetune_layers"],
+                        help='số tầng trên cùng được fine-tune, hoặc "all"')
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()

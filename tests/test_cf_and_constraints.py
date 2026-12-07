@@ -5,7 +5,7 @@ import torch
 from fastapi.testclient import TestClient
 
 from newsrec.model import CoClick, build_model
-from newsrec.preprocess import build_coclick, user_sequences
+from newsrec.preprocess import build_coclick, build_coclick_snapshots, user_sequences
 
 
 def test_coclick_graph_counts_nearby_pairs():
@@ -33,15 +33,49 @@ def test_coclick_score_uses_only_history_neighbors():
     cf = CoClick(nb, w)
     hist = torch.tensor([[0, 2, 3]])
     cands = torch.tensor([[1, 2]])
-    assert torch.allclose(cf.raw(cands, hist), torch.tensor([[0.75, 0.0]]))  # tin 2 có hàng xóm 1, không nằm trong lịch sử
-    assert torch.allclose(cf(cands, hist), torch.zeros(1, 2))  # khởi tạo 0: chưa ảnh hưởng điểm
+    time = torch.tensor([5])
+    assert torch.allclose(cf.raw(cands, hist, time), torch.tensor([[0.75, 0.0]]))  # tin 2 có hàng xóm 1, không nằm trong lịch sử
+    assert torch.allclose(cf(cands, hist, time), torch.zeros(1, 2))  # khởi tạo 0: chưa ảnh hưởng điểm
 
 
-def test_preprocess_writes_coclick_graph(data):
-    nb, w = data.cf
-    assert nb.shape == (data.info["num_news"], 20) and nb.shape == w.shape
-    assert (nb[1:, 0] > 0).any() and nb.max() < data.info["num_news"]
+def test_coclick_snapshots_only_use_earlier_days():
+    # lịch sử 1 -> 2 (đọc trước cả tập), click tin 3 ở ngày 0 và tin 4 ở ngày 1
+    nb, _ = build_coclick_snapshots([np.array([1, 2, 3, 4])], [np.array([0, 0, 1, 2])], 3, num_news=5, window=1, top_k=3)
+    assert set(nb[0, 2].tolist()) == {1, 0} and (nb[0, 3] == 0).all()  # ngày 0: chưa thấy click tin 3
+    assert 3 in nb[1, 2] and (nb[1, 4] == 0).all()                     # ngày 1: có click ngày 0, chưa có ngày 1
+    assert 4 in nb[2, 3]                                               # sau train: đủ mọi click
+
+
+def test_coclick_picks_snapshot_by_day():
+    nb = np.array([[[0], [0], [0]], [[0], [2], [1]]])  # ảnh chụp 0 chưa có cạnh, ảnh chụp 1 có cạnh 1-2
+    w = np.array([[[0.0], [0.0], [0.0]], [[0.0], [0.5], [0.5]]], dtype=np.float32)
+    cf = CoClick(nb, w, first_day=3)
+    hist, cands = torch.tensor([[2], [2], [2]]), torch.tensor([[1], [1], [1]])
+    s = cf.raw(cands, hist, torch.tensor([3 * 24 + 23, 4 * 24, 9 * 24]))  # cuối ngày 3, đầu ngày 4, rất lâu sau
+    assert s[:, 0].tolist() == [0.0, 0.5, 0.5]
+
+
+def test_preprocess_writes_coclick_snapshots(data):
+    nb, w, first_day = data.cf
+    train = data.split("train")
+    days = train.time.max() // 24 - first_day + 2
+    assert first_day == train.time.min() // 24
+    assert nb.shape == (days, data.info["num_news"], 20) and nb.shape == w.shape
+    assert (nb[-1, 1:, 0] > 0).any() and nb.max() < data.info["num_news"]
     assert (w >= 0).all()
+
+
+def test_coclick_snapshot_has_no_label_leakage(data):
+    """Ảnh chụp k phải giống hệt đồ thị xây lại chỉ từ lịch sử và click train của các ngày trước ngày first_day + k:
+    click của một lượt hiển thị (nhãn của nó) không được góp vào ảnh chụp mà chính lượt đó dùng."""
+    nb, w, first_day = data.cf
+    b = data.split("train")
+    seqs, hours = user_sequences(b.user, b.time, b.hist_ptr, b.hist, b.cand_ptr, b.cand, b.label, return_hours=True)
+    for k in range(len(nb)):
+        cutoff = (first_day + k) * 24
+        kept = [s[h < cutoff] for s, h in zip(seqs, hours)]
+        nb_k, w_k = build_coclick(kept, data.info["num_news"])
+        assert (nb[k] == nb_k).all() and np.allclose(w[k], w_k)
 
 
 def test_model_with_and_without_cf(cfg, data):

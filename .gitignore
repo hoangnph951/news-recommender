@@ -11,3 +11,13 @@ checkpoints/
 
 # Tài liệu môn học
 slide hệ gợi ý/
+
+# Gói code để upload lên Kaggle
+dist/
+
+# Kết quả huấn luyện (best.pt, news_vecs.npy... lớn, lấy từ Drive)
+runs/
+runs_small/
+
+# Trạng thái và log của scripts/kaggle_autorun.py
+kaggle_autorun/

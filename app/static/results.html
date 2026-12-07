@@ -7,37 +7,77 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header>
-  <h1>Kết quả thực nghiệm</h1>
-  <nav><a href="/">Demo</a><a href="/results" class="active">Kết quả thực nghiệm</a></nav>
+<header class="topbar">
+  <div class="brand"><span class="logo">N</span>Gợi ý tin tức</div>
+  <nav class="nav"><a href="/">Demo</a><a href="/results" class="active">Kết quả thực nghiệm</a></nav>
 </header>
-<main class="single">
-  <p class="muted">Tập dev MIND, xếp hạng toàn bộ ứng viên của mỗi impression. Đơn vị: %. Nhiều seed thì hiển thị trung bình ± độ lệch chuẩn.
-    Dòng "Slide L9" là kết quả công bố trên tập <b>test</b> MIND-large (Wu et al. 2020), chỉ để tham chiếu.</p>
-  <div class="tabs" id="tabs"></div>
-  <div class="table-wrap"><table id="table"></table></div>
+
+<main class="page">
+  <div class="page-head">
+    <h1>Kết quả thực nghiệm</h1>
+    <p>Đánh giá trên tập dev MIND: mỗi lượt hiển thị, mô hình xếp hạng toàn bộ tin ứng viên. Đơn vị: %.
+      Dòng NRMS là kết quả công bố trên tập test MIND-large (Wu và cộng sự, 2020), chỉ để tham chiếu.</p>
+  </div>
+
+  <div class="stats" id="stats"></div>
+
+  <div class="panel">
+    <div class="table-head">
+      <h2 id="table-title">Tất cả mô hình</h2>
+      <div class="segmented" id="tabs"></div>
+    </div>
+    <div class="table-wrap"><table id="table"></table></div>
+  </div>
+
+  <details class="panel glossary">
+    <summary>Các độ đo nghĩa là gì?</summary>
+    <dl>
+      <dt>AUC</dt><dd>Xác suất một tin được click xếp trên một tin không được click. 50% là đoán ngẫu nhiên.</dd>
+      <dt>MRR</dt><dd>Trung bình của 1 / vị trí tin được click đầu tiên. Tin click nằm ở đầu danh sách thì MRR cao.</dd>
+      <dt>nDCG@5</dt><dd>Chất lượng của 5 vị trí đầu, tính cả thứ tự: tin click càng ở trên càng được điểm cao.</dd>
+      <dt>nDCG@10</dt><dd>Như nDCG@5 nhưng xét 10 vị trí đầu.</dd>
+      <dt>Nhóm user</dt><dd>"Đã có trong train": user xuất hiện trong dữ liệu huấn luyện. "User mới": chưa từng xuất hiện.</dd>
+    </dl>
+  </details>
 </main>
+
 <script>
 const NAMES = ["AUC", "MRR", "nDCG@5", "nDCG@10"];
 const LABELS = { overall: "Tổng thể", overlap: "User đã có trong train", unseen: "User mới" };
-const SLIDE = { overall: [67.76, 33.05, 35.94, 41.63], overlap: [68.23, 33.05, 36.03, 41.74], unseen: [67.41, 33.05, 35.88, 41.55] };
-let data, group = "overall";
+const REF = { overall: [67.76, 33.05, 35.94, 41.63], overlap: [68.23, 33.05, 36.03, 41.74], unseen: [67.41, 33.05, 35.88, 41.55] };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const pct = (v) => (100 * v).toFixed(2);
+let data, group = "overall";
 
 function render() {
   document.getElementById("tabs").innerHTML = data.groups.map((g) =>
-    `<button class="${g === group ? "active" : ""}" data-g="${g}">${LABELS[g]}</button>`).join("");
-  const best = NAMES.map((_, i) => Math.max(...data.rows.map((r) => r[group][NAMES[i]][0])));
-  const rows = data.rows.map((r) => `<tr><td>${esc(r.method)}</td><td>${r.n}</td>${NAMES.map((k, i) => {
+    `<button data-g="${g}" aria-pressed="${g === group}">${LABELS[g] || g}</button>`).join("");
+  const rows = data.rows;
+  const best = NAMES.map((k) => Math.max(...rows.map((r) => r[group][k][0])));
+
+  // Thẻ tóm tắt: mô hình có AUC cao nhất, so với NRMS tham chiếu
+  const top = rows.length ? rows.reduce((a, b) => (b[group].AUC[0] > a[group].AUC[0] ? b : a)) : null;
+  document.getElementById("stats").innerHTML = top ? NAMES.map((k, i) => {
+    const v = 100 * top[group][k][0], d = v - REF[group][i];
+    return `<div class="panel stat"><div class="k">${k}</div><div class="v">${v.toFixed(2)}</div>
+      <div class="d">${d >= 0 ? "+" : ""}${d.toFixed(2)} so với NRMS</div></div>`;
+  }).join("") : "";
+  document.getElementById("table-title").textContent = top ? `Tốt nhất: ${top.method}` : "Tất cả mô hình";
+
+  const body = rows.map((r) => `<tr><td>${esc(r.method)}${r.n > 1 ? ` <span class="sd">(${r.n} seed)</span>` : ""}</td>${NAMES.map((k, i) => {
     const [m, s] = r[group][k];
-    return `<td class="${m === best[i] ? "best" : ""}">${(100 * m).toFixed(2)}${r.n > 1 ? ` ± ${(100 * s).toFixed(2)}` : ""}</td>`;
+    return `<td class="${m === best[i] ? "best" : ""}">${pct(m)}${r.n > 1 ? ` <span class="sd">± ${pct(s)}</span>` : ""}</td>`;
   }).join("")}</tr>`).join("");
   document.getElementById("table").innerHTML =
-    `<thead><tr><th>Mô hình</th><th>Seed</th>${NAMES.map((k) => `<th>${k}</th>`).join("")}</tr></thead>
-     <tbody><tr class="ref"><td>Slide L9: NRMS (MIND-large test)</td><td>–</td>${SLIDE[group].map((v) => `<td>${v.toFixed(2)}</td>`).join("")}</tr>
-     ${rows || `<tr><td colspan="6" class="muted">Chưa có run nào trong thư mục runs/</td></tr>`}</tbody>`;
+    `<thead><tr><th>Mô hình</th>${NAMES.map((k) => `<th>${k}</th>`).join("")}</tr></thead>
+     <tbody>${body || `<tr><td colspan="5" class="sd">Chưa có run nào trong thư mục runs/</td></tr>`}
+     <tr class="ref"><td>NRMS (tham chiếu, MIND-large test)</td>${REF[group].map((v) => `<td>${v.toFixed(2)}</td>`).join("")}</tr></tbody>`;
 }
-document.getElementById("tabs").addEventListener("click", (e) => { if (e.target.dataset.g) { group = e.target.dataset.g; render(); } });
+
+document.getElementById("tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b) { group = b.dataset.g; render(); }
+});
 fetch("/api/results").then((r) => r.json()).then((d) => { data = d; render(); });
 </script>
 </body>

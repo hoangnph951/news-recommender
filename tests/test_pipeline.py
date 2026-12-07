@@ -8,7 +8,7 @@ from newsrec.analysis import bootstrap, ensemble, fast_auc, results_table
 from newsrec.baselines import BASELINES
 from newsrec.config import load_config, save_config
 from newsrec.data import TrainDataset, collate
-from newsrec.evaluate import metrics_report, save_run
+from newsrec.evaluate import dev_report, metrics_report, save_run, split_dev
 from newsrec.metrics import per_impression
 from newsrec.losses import augment, contrastive_loss, ranking_loss
 from newsrec.model import Popularity, build_model
@@ -73,6 +73,10 @@ def test_augment_keeps_valid_history():
     ["model.user.recency=none"],
     ["model.cf=false"],
     ["model.recent_sim=0"],
+    ["model.popularity_source=shows"],
+    ["model.max_history=100", "model.plm.max_len=32"],
+    ["model.plm.grad_checkpoint=true", "model.plm.finetune_layers=2"],
+    ["model.plm.finetune_layers=all", "model.plm.grad_checkpoint=true"],
     ["model.user_encoder=mean", "model.popularity=false"],
     ["train.loss=listwise"],
     ["model.text_encoder=glove", "model.views=[text]"],
@@ -102,9 +106,13 @@ def test_train_full_model_and_resume(cfg, data, tmp_path):
     assert report["overall"]["AUC"] > 0.8, report
     assert not (run / "INCOMPLETE").exists()
     metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
-    assert metrics["num_impressions"] == 60 and set(metrics) >= {"overall", "overlap", "unseen"}
+    # độ đo báo cáo chỉ tính trên nửa sau (theo thời gian) của dev; dev_scores vẫn phủ toàn bộ dev
+    assert metrics["num_impressions"] == 30 and set(metrics) >= {"overall", "overlap", "unseen", "select", "dev_full"}
     assert np.load(run / "dev_scores.npy").shape == (60 * 5,)
     assert np.load(run / "news_vecs.npy").shape == (31, 32)
+    timing = metrics["timing"]  # dùng để ước lượng CU: cộng dồn qua lần bị ngắt và lần chạy tiếp
+    assert timing["steps"] > 1 and timing["train_seconds"] > 0 and timing["sec_per_step"] > 0
+    assert timing["final_eval_seconds"] >= 0
 
 
 def test_glove_baseline_trains(cfg, data, tmp_path):
@@ -157,15 +165,17 @@ def test_fast_auc_matches_reference(data):
     assert fast_auc(dev.label, scores, dev.impression_of_candidate, len(dev)) == pytest.approx(reference)
 
 
-def test_cross_fitted_ensemble(data, data_dir, tmp_path):
+def test_tuned_ensemble(data, data_dir, tmp_path):
     dev = data.split("dev")
     for name, (method, fn) in BASELINES.items():
         scores = fn(data, dev)
         save_run(tmp_path / name, name, method, metrics_report(dev, scores), scores)
     report = ensemble([tmp_path / n for n in BASELINES], data_dir, "ens", tune=True, runs_dir=tmp_path)
     metrics = json.loads((tmp_path / "ens" / "metrics.json").read_text(encoding="utf-8"))
-    assert len(metrics["fold_weights"]) == 2
-    assert report["overall"]["AUC"] > 0.9  # trọng số phải dồn về TF-IDF, baseline tốt nhất trên dữ liệu giả lập
+    # trọng số chọn trên phần chọn của dev phải dồn về TF-IDF, baseline tốt nhất trên dữ liệu giả lập
+    weights = dict(zip(BASELINES, metrics["weights"]))
+    assert weights["tfidf"] == max(weights.values())
+    assert report["overall"]["AUC"] > 0.9
 
 
 def test_select_writes_best_configuration(tmp_path, monkeypatch, tiny_sets, data):
@@ -196,3 +206,102 @@ def test_position_embedding_marks_most_recent_click(cfg, data):
     out = enc.add_position(hist, ids != 0)
     assert torch.allclose(out[0, -1], enc.position[-1]) and torch.allclose(out[1, -1], enc.position[-1])
     assert torch.all(out[0, :-2] == 0)  # vị trí padding không nhận embedding
+
+
+def test_dev_split_is_by_time(data):
+    dev = data.split("dev")
+    select, report = split_dev(dev)
+    assert len(select) + len(report) == len(dev) and not set(select) & set(report)
+    assert dev.time[select].max() <= dev.time[report].min()  # phần chọn đứng trước phần báo cáo
+    scores = np.random.default_rng(0).normal(size=len(dev.cand)).astype(np.float32)
+    report_ = dev_report(dev, scores)
+    assert report_["num_impressions"] == len(report)
+    assert report_["dev_full"] == metrics_report(dev, scores)["overall"]
+
+
+def test_full_finetune_runs_from_tokens_without_cache(cfg, data):
+    from newsrec.plm_cache import cache_dir
+
+    cfg["model"]["plm"].update(finetune_layers="all", grad_checkpoint=True)
+    model = build_model(cfg, data)
+    text = model.news_encoder.text
+    assert text.cache is None and text.embeddings is not None
+    assert not (cache_dir(data.dir, cfg["model"]["plm"]) / "meta.json").exists()  # không dựng cache PLM
+    assert not any(p.requires_grad for p in text.embeddings.parameters())  # lớp embedding giữ cố định
+    from newsrec.plm_cache import load_plm
+    assert all(p.requires_grad for p in text.layers.parameters())
+    assert len(text.layers) == load_plm(cfg["model"]["plm"]["name"]).config.num_hidden_layers  # mọi tầng
+    assert not any(k.startswith("news_encoder.text.tok_") for k in model.state_dict())  # token không vào checkpoint
+    vecs = model.news_encoder(torch.arange(5))
+    assert vecs.shape == (5, cfg["model"]["news_dim"]) and torch.isfinite(vecs).all()
+
+
+def test_deferred_final_eval_progress_and_oom_skip(cfg, data, tmp_path, monkeypatch):
+    from newsrec.model import NewsRecModel
+
+    run = tmp_path / "v3"
+    cfg["train"].update(epochs=1, final_eval_hours=1e6, save_every_minutes=1e-9)
+    cfg["eval"]["predict_test"] = True
+    forward, calls = NewsRecModel.forward, {"n": 0}
+
+    def flaky(self, batch):  # batch đầu tiên giả lập tràn VRAM
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise torch.cuda.OutOfMemoryError("giả lập")
+        return forward(self, batch)
+
+    monkeypatch.setattr(NewsRecModel, "forward", flaky)
+    assert train(cfg, run) is None  # train xong nhưng không đủ "thời gian" cho đánh giá cuối
+    assert "đánh giá cuối" in (run / "INCOMPLETE").read_text(encoding="utf-8")
+    progress = json.loads((run / "progress.json").read_text(encoding="utf-8"))
+    assert progress["global_step"] == progress["total_steps"] > 1
+    cfg["train"]["final_eval_hours"] = 0
+    report = train(cfg, run, resume=True)  # lần sau chỉ còn đánh giá cuối
+    assert report is not None and not (run / "INCOMPLETE").exists()
+    metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["oom_skipped"] == 1
+    assert (run / "prediction.zip").exists() and (run / "test_scores.npy").exists()
+    assert not list(run.glob("*.tmp"))
+
+
+def test_history_cache_only_candidates_go_through_plm(cfg, data, tmp_path):
+    cfg["model"]["plm"].update(finetune_layers="all", history_cache_refresh=3)
+    model = build_model(cfg, data)
+    text = model.history_cache()
+    assert text is not None and text.vec_cache is None
+    text.refresh_cache()
+    assert text.vec_cache.shape == (data.info["num_news"], cfg["model"]["news_dim"])
+    ds = TrainDataset(data.split("train"), cfg["model"]["max_history"], "sampled", 4, 10)
+    batch = collate([ds[i] for i in range(8)])
+    calls = []
+    encode = text.encode
+    text.encode = lambda ids: calls.append(ids.clone()) or encode(ids)
+    model.train()
+    out = model(batch)
+    encoded = torch.cat(calls).unique()
+    assert set(encoded.tolist()) == set(batch["candidates"].unique().tolist())  # chỉ ứng viên chạy qua PLM
+    out["scores"].sum().backward()
+    assert all(p.grad is not None for p in text.layers.parameters())
+    calls.clear()
+    model.eval()
+    with torch.no_grad():
+        model(batch)
+    assert set(torch.cat(calls).unique().tolist()) >= set(batch["history"].unique().tolist()) - {0}  # eval: tính mới hết
+    run = tmp_path / "cached"
+    cfg["train"]["epochs"] = 1
+    assert train(cfg, run)["overall"]["AUC"] > 0.6
+
+
+def test_behavior_chunks_match_whole_file(raw_dirs, data):
+    """Đọc behaviors theo khúc nhỏ (để vừa RAM với MIND-large) phải ra đúng các mảng đã lưu."""
+    import pandas as pd
+    from newsrec.preprocess import behavior_arrays
+
+    meta = data.meta
+    base = pd.Timestamp(data.info["base_time"])
+    user_index = {u: i for i, u in enumerate(meta["users"]) if u}
+    for split in ("train", "test"):
+        arr = behavior_arrays(raw_dirs[split] / "behaviors.tsv", meta["news_index"], user_index, base, chunksize=7)
+        saved = data.split(split)
+        for k, v in arr.items():
+            assert np.array_equal(v, getattr(saved, k)), (split, k)

@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from newsrec.data import MindData
-from newsrec.evaluate import metrics_report, print_report, save_run
+from newsrec.evaluate import dev_report, print_report, save_run, split_dev, write_prediction
 from newsrec.metrics import NAMES, per_impression
 
 GROUPS = ("overall", "overlap", "unseen")
@@ -93,43 +93,60 @@ def tune_weights(members, labels, imp, n_imp, keep, grid=(0.0, 0.25, 0.5, 0.75, 
     return weights / weights.sum()
 
 
-def ensemble(run_dirs, data_dir, name, weights=None, tune=False, runs_dir="runs", folds=2, seed=0):
-    """Cộng điểm đã chuẩn hoá của nhiều run.
+def ensemble(run_dirs, data_dir, name, weights=None, tune=False, runs_dir="runs", test=False):
+    """Cộng điểm đã chuẩn hoá z-score trong từng impression của nhiều run.
 
-    tune=True: chọn trọng số bằng cross-fitting. Tập dev chia ngẫu nhiên theo impression thành `folds`
-    phần; điểm của mỗi phần dùng trọng số chọn trên các phần còn lại. Nhờ vậy độ đo báo cáo trên toàn
-    bộ dev không bị "học trên chính tập đánh giá".
+    tune=True: chọn trọng số chỉ trên phần "chọn" của dev (nửa đầu theo thời gian), độ đo báo cáo tính trên
+    phần còn lại, nên không bị "học trên chính tập đánh giá". test=True: gộp thêm test_scores.npy của các
+    run bằng cùng trọng số và ghi file nộp leaderboard.
     """
-    dev = MindData(data_dir).split("dev")
+    data = MindData(data_dir)
+    dev = data.split("dev")
     members = [standardize(np.load(Path(d) / "dev_scores.npy"), dev.cand_ptr) for d in run_dirs]
     extra = {"members": [str(d) for d in run_dirs]}
     if tune:
-        imp = dev.impression_of_candidate
-        fold_of_imp = np.random.default_rng(seed).integers(0, folds, len(dev))
-        fold = fold_of_imp[imp]
-        total = np.zeros(len(dev.cand))
-        extra["fold_weights"] = []
-        for f in range(folds):
-            w = tune_weights(members, dev.label, imp, len(dev), fold != f)
-            total[fold == f] = sum(wi * m[fold == f] for wi, m in zip(w, members))
-            extra["fold_weights"].append(w.round(3).tolist())
-            print(f"  fold {f}: trọng số {w.round(3).tolist()}")
-    else:
-        weights = weights or [1.0] * len(run_dirs)
-        total = sum(w * m for w, m in zip(weights, members))
-        extra["weights"] = weights
-    report = metrics_report(dev, total.astype(np.float32))
+        select, _ = split_dev(dev)
+        keep = np.zeros(len(dev), dtype=bool)
+        keep[select] = True
+        weights = tune_weights(members, dev.label, dev.impression_of_candidate, len(dev),
+                               keep[dev.impression_of_candidate]).tolist()
+        print(f"  trọng số chọn trên phần chọn của dev: {np.round(weights, 3).tolist()}")
+    weights = list(weights or [1.0] * len(run_dirs))
+    extra["weights"] = np.round(weights, 4).tolist()
+    total = sum(w * m for w, m in zip(weights, members)).astype(np.float32)
+    report = dev_report(dev, total)
     print_report(name, report)
-    method = f"Ensemble {len(run_dirs)} mô hình" + (" (trọng số cross-fit)" if tune else "")
-    save_run(Path(runs_dir) / name, name, method, report, total.astype(np.float32), extra)
+    method = f"Ensemble {len(run_dirs)} mô hình" + (" (trọng số chọn trên phần chọn của dev)" if tune else "")
+    out = Path(runs_dir) / name
+    save_run(out, name, method, report, total, extra)
+    if test:
+        test_split = data.split("test")
+        test_total = sum(w * standardize(np.load(Path(d) / "test_scores.npy"), test_split.cand_ptr)
+                         for w, d in zip(weights, run_dirs)).astype(np.float32)
+        np.save(out / "test_scores.npy", test_total)
+        write_prediction(test_split, test_total, out / "prediction")
+        print(f"  -> {out / 'prediction.zip'}")
     return report
 
 
-def bootstrap(run_a, run_b, data_dir, n=1000, seed=0):
-    """Paired bootstrap theo impression: A có tốt hơn B một cách có ý nghĩa thống kê không?"""
+def rescore(run_dirs, data_dir):
+    """Tính lại metrics.json theo giao thức chia dev từ dev_scores.npy đã có (không cần mô hình hay GPU)."""
     dev = MindData(data_dir).split("dev")
-    rows_a = per_impression(dev.label, np.load(Path(run_a) / "dev_scores.npy"), dev.cand_ptr)
-    rows_b = per_impression(dev.label, np.load(Path(run_b) / "dev_scores.npy"), dev.cand_ptr)
+    for d in run_dirs:
+        path = Path(d) / "metrics.json"
+        old = json.loads(path.read_text(encoding="utf-8"))
+        report = dev_report(dev, np.load(Path(d) / "dev_scores.npy"))
+        keep = {k: v for k, v in old.items() if k not in report and k not in ("overall", "overlap", "unseen")}
+        path.write_text(json.dumps({**keep, **report}, indent=2, ensure_ascii=False), encoding="utf-8")
+        print_report(str(d), report)
+
+
+def bootstrap(run_a, run_b, data_dir, n=1000, seed=0):
+    """Paired bootstrap theo impression trên phần báo cáo của dev: A có tốt hơn B có ý nghĩa thống kê không?"""
+    dev = MindData(data_dir).split("dev")
+    _, report_imps = split_dev(dev)
+    rows_a = per_impression(dev.label, np.load(Path(run_a) / "dev_scores.npy"), dev.cand_ptr)[report_imps]
+    rows_b = per_impression(dev.label, np.load(Path(run_b) / "dev_scores.npy"), dev.cand_ptr)[report_imps]
     ok = ~(np.isnan(rows_a).any(1) | np.isnan(rows_b).any(1))
     diff = rows_a[ok] - rows_b[ok]
     rng = np.random.default_rng(seed)
@@ -152,13 +169,16 @@ def main():
     e.add_argument("runs", nargs="+")
     e.add_argument("--name", required=True)
     e.add_argument("--weights", nargs="*", type=float)
-    e.add_argument("--tune", action="store_true", help="chọn trọng số bằng cross-fitting trên dev")
+    e.add_argument("--tune", action="store_true", help="chọn trọng số trên phần chọn của dev")
+    e.add_argument("--test", action="store_true", help="gộp thêm test_scores.npy và ghi prediction.zip")
     e.add_argument("--runs-dir", default="runs")
     b = sub.add_parser("bootstrap")
     b.add_argument("run_a")
     b.add_argument("run_b")
     b.add_argument("-n", type=int, default=1000)
-    for p in (e, b):
+    r = sub.add_parser("rescore", help="tính lại metrics.json theo giao thức chia dev cho run cũ")
+    r.add_argument("runs", nargs="+")
+    for p in (e, b, r):
         p.add_argument("--data", default="data/processed/mind_large")
     args = parser.parse_args()
 
@@ -168,7 +188,9 @@ def main():
         Path(args.out).write_text(text + "\n", encoding="utf-8")
         print(text)
     elif args.cmd == "ensemble":
-        ensemble(args.runs, args.data, args.name, args.weights, args.tune, args.runs_dir)
+        ensemble(args.runs, args.data, args.name, args.weights, args.tune, args.runs_dir, args.test)
+    elif args.cmd == "rescore":
+        rescore(args.runs, args.data)
     else:
         for k, v in bootstrap(args.run_a, args.run_b, args.data, args.n).items():
             print(f"{k:<8} chênh lệch {100 * v['diff']:+.2f}  CI95 [{100 * v['ci95'][0]:+.2f}, {100 * v['ci95'][1]:+.2f}]"

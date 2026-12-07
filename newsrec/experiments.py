@@ -27,6 +27,7 @@ from newsrec.train import train
 SMALL = "data.dir=data/processed/mind_small"
 SELECTED = "configs/selected.yaml"  # tạo ra bởi lệnh select; chưa có thì dùng configs/full.yaml
 PLMS = ["BAAI/bge-base-en-v1.5", "bert-base-uncased", "roberta-base"]
+V3 = "configs/v3.yaml"  # cấu hình cuối, bản đầy đủ nhất (lý do ghi trong file)
 
 # nhóm -> (thư mục run, [(tên, config, ghi đè, mô tả)])
 EXPERIMENTS = {
@@ -49,6 +50,7 @@ EXPERIMENTS = {
         ("abl_reference", SELECTED, [SMALL], "Đầy đủ (cấu hình đã chọn)"),
         ("abl_nrms_glove", "configs/nrms_glove.yaml", [SMALL], "NRMS (GloVe, tái lập)"),
         ("abl_no_views", SELECTED, [SMALL, "model.views=[text]"], "Bỏ chuyên mục và entity"),
+        ("abl_no_entity", SELECTED, [SMALL, "model.views=[text,category,subcategory]"], "Bỏ entity, giữ chuyên mục"),
         ("abl_title_only", SELECTED, [SMALL, "model.plm.fields=title", "model.plm.max_len=32"], "Chỉ dùng tiêu đề"),
         ("abl_no_pop", SELECTED, [SMALL, "model.popularity=false"], "Bỏ popularity"),
         ("abl_no_recency", SELECTED, [SMALL, "model.user.recency=none"], "Bỏ embedding vị trí (sở thích ngắn hạn)"),
@@ -69,6 +71,13 @@ EXPERIMENTS = {
         ("full_attn", SELECTED, ["model.user_encoder=attn"], "Đề xuất, user encoder self-attention"),
         ("full_roberta", SELECTED, ["model.plm.name=roberta-base"], "Đề xuất, PLM roberta-base"),
     ]),
+    # ---- Bản cuối v3 (notebooks/kaggle_v3.ipynb): fine-tune mọi tầng PLM, mỗi run kèm điểm tập test.
+    # Các run được gộp thành ensemble (trọng số chọn trên phần chọn của dev). Gộp mô hình khác PLM (bge, E5)
+    # tăng nhiều hơn gộp nhiều seed của cùng một mô hình; thêm seed tăng thêm một chút.
+    "v3": ("runs", [
+        ("v3_bge", V3, [], "Đề xuất v3: bge-base fine-tune mọi tầng"),
+        ("v3_e5", V3, ["model.plm.name=intfloat/e5-base-v2"], "Đề xuất v3: E5-base-v2 fine-tune mọi tầng"),
+    ]),
 }
 
 
@@ -76,6 +85,12 @@ def resolve(config):
     if config == SELECTED and not Path(SELECTED).exists():
         return "configs/full.yaml"
     return config
+
+
+def select_auc(path):
+    """AUC dùng để chọn: phần "chọn" của dev nếu run có (giao thức v2), không thì AUC tổng thể."""
+    m = json.loads(Path(path).read_text(encoding="utf-8"))
+    return (m.get("select") or m["overall"])["AUC"]
 
 
 def run_group(group, seeds, extra_sets, device, only=None, runs_dir=None):
@@ -104,7 +119,7 @@ def select(group, runs_dir=None):
     scores = defaultdict(list)
     for name, _, sets, _ in items:
         for path in Path(runs_dir or default_dir).glob(f"{name}_seed*/metrics.json"):
-            scores[name].append(json.loads(path.read_text(encoding="utf-8"))["overall"]["AUC"])
+            scores[name].append(select_auc(path))
     if not scores:
         raise SystemExit(f"Chưa có run nào của nhóm {group}")
     for name in sorted(scores, key=lambda n: -np.mean(scores[n])):

@@ -1,0 +1,28 @@
+# Cấu hình cuối v3: bản đầy đủ nhất để train trên Kaggle (xem notebooks/kaggle_v3.ipynb).
+# Chỉ dùng thông tin có trước thời điểm gợi ý (không dùng log hiển thị "tương lai" của tập test).
+# So với full.yaml (run đầu, 72,60 AUC dev):
+#   - fine-tune MỌI tầng của PLM (không cache): thay đổi có lợi nhất trong các bài nộp leaderboard MIND
+#     (keepkeen/mind-news-rec: toàn bộ tầng 71,11 dev so với 2 tầng 69,65-70,48; +0,74 AUC trên test khi thêm vào ensemble).
+#   - lịch sử 100 tin (các đội top MIND: +0,7 AUC so với 50 tin).
+#   - văn bản 64 token (tiêu đề + phần lớn đoạn tóm tắt), như nhánh tốt nhất của keepkeen.
+#   - popularity chỉ dùng số lần hiển thị trong QUÁ KHỨ: tập test không có nhãn click.
+#   - 1 epoch: run đầu đạt tốt nhất ở bước 60.000/105.740 (đầu epoch 2), epoch 2 gần như không thêm gì.
+#     Lịch learning rate giảm về 0 ở cuối epoch 1 nên không cần epoch thứ hai; tiết kiệm một nửa thời gian.
+#   - cache vector lịch sử (SpeedyFeed, Xiao và cộng sự 2022): chỉ tin ứng viên (~320 tin/batch) chạy qua PLM có
+#     gradient, tin lịch sử (~2.000 tin/batch) dùng vector văn bản tính gần đây, làm mới toàn bộ mỗi 2.000 bước.
+#     Nhanh hơn khoảng 8 lần so với chạy PLM cho mọi tin, nên fine-tune mọi tầng vừa sức GPU T4 (~1 giây/bước).
+base: full.yaml
+name: v3_bge
+model:
+  max_history: 100
+  popularity_source: shows
+  plm:
+    max_len: 64
+    finetune_layers: all
+    history_cache_refresh: 2000
+    grad_checkpoint: false         # chỉ ~320 tin/batch qua PLM nên đủ VRAM 16 GB mà không cần tính lại activation
+train:
+  epochs: 1
+  eval_every: 10000
+eval:
+  predict_test: true

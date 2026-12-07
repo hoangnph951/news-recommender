@@ -25,13 +25,45 @@ def extract(archive, target):
         z.extractall(target)
 
 
+def flatten_split(target):
+    """Đưa behaviors.tsv, news.tsv... về thẳng thư mục split.
+
+    Tuỳ nơi đóng gói, file zip có thể chứa thêm một lớp thư mục (MINDlarge_train/news.tsv) hoặc một file zip lồng
+    bên trong. Trả về True nếu sau cùng có đủ behaviors.tsv và news.tsv.
+    """
+    for _ in range(3):
+        if (target / "behaviors.tsv").exists() and (target / "news.tsv").exists():
+            return True
+        hits = sorted((p for p in target.rglob("behaviors.tsv") if "__MACOSX" not in p.parts), key=lambda p: len(p.parts))
+        if hits and (hits[0].parent / "news.tsv").exists():
+            src = hits[0].parent
+            for f in list(src.iterdir()):
+                dst = target / f.name
+                if dst.exists() and dst != f:
+                    shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
+                shutil.move(str(f), str(dst))
+            continue
+        nested = [z for z in target.rglob("*.zip") if "__MACOSX" not in z.parts]
+        if not nested:
+            break
+        for z in nested:
+            extract(z, z.parent)
+            z.unlink()
+    return (target / "behaviors.tsv").exists() and (target / "news.tsv").exists()
+
+
+def show_tree(target, limit=30):
+    files = sorted(str(p.relative_to(target)) for p in target.rglob("*"))
+    return "\n".join(files[:limit]) + (f"\n... ({len(files)} mục)" if len(files) > limit else "")
+
+
 def download_mind(size, splits, raw):
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import GatedRepoError
 
     for split in splits:
         target = raw / f"MIND{size}_{split}"
-        if (target / "behaviors.tsv").exists():
+        if target.exists() and flatten_split(target):
             print(f"{target} đã có, bỏ qua")
             continue
         filename = f"MIND{size}_{split}.zip"
@@ -42,7 +74,10 @@ def download_mind(size, splits, raw):
             sys.exit("Chưa có quyền tải: hãy đồng ý điều khoản ở https://huggingface.co/datasets/yjw1029/MIND "
                      "rồi chạy `hf auth login` (hoặc đặt HF_TOKEN).")
         extract(archive, target)
-        print(f"  -> {target}")
+        if not flatten_split(target):
+            sys.exit(f"Giải nén {filename} nhưng không thấy behaviors.tsv và news.tsv. Nội dung {target}:\n"
+                     + show_tree(target))
+        print(f"  -> {target}: " + ", ".join(sorted(p.name for p in target.iterdir())))
     shutil.rmtree(raw / ".hf_cache", ignore_errors=True)  # xoá file zip đã giải nén cho đỡ tốn chỗ
 
 

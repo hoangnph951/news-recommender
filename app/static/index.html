@@ -3,94 +3,240 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>News Recommender</title>
+<title>Gợi ý tin tức</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header>
-  <h1>Gợi ý tin tức</h1>
-  <label>User
-    <select id="user"><option value="__new__">User mới (chưa có lịch sử)</option></select>
+<header class="topbar">
+  <div class="brand"><span class="logo">N</span>Gợi ý tin tức</div>
+  <nav class="nav"><a href="/" class="active">Demo</a><a href="/results">Kết quả thực nghiệm</a></nav>
+  <label class="user-pick">Người dùng
+    <select id="user"><option value="__new__">Người dùng mới (chưa đọc gì)</option></select>
   </label>
-  <nav><a href="/" class="active">Demo</a><a href="/results">Kết quả thực nghiệm</a></nav>
-  <span id="method" class="muted"></span>
 </header>
-<main class="grid">
-  <section>
-    <div class="filters" id="filters">
-      <p class="filters-title">Yêu cầu của bạn <span class="muted">(gợi ý dựa trên ràng buộc)</span></p>
-      <p id="new-user-hint" class="muted" hidden>Bạn chưa có lịch sử đọc: hãy chọn chuyên mục quan tâm để nhận gợi ý phù hợp.</p>
-      <div id="cats" class="chips"></div>
-      <label class="age">Chỉ lấy tin trong
-        <select id="age">
-          <option value="">mọi thời điểm</option>
-          <option value="6">6 giờ gần đây</option>
-          <option value="24">24 giờ gần đây</option>
-          <option value="72">72 giờ gần đây</option>
-        </select>
-      </label>
+
+<main class="layout">
+  <aside class="profile">
+    <div class="panel">
+      <div class="panel-head"><h2>Hồ sơ đọc</h2><span class="count" id="hist-count"></span></div>
+      <div class="interest" id="interest"></div>
+      <h3 class="sub">Đọc gần đây</h3>
+      <ol class="history-list" id="history"></ol>
+      <button class="link" id="more-hist" hidden>Xem thêm</button>
     </div>
-    <h2>Gợi ý cho bạn <span id="pop" class="muted"></span></h2>
-    <p id="relaxed" class="notice" hidden></p>
-    <div id="recs"><p class="muted">Đang tải…</p></div>
+    <p class="model-info" id="method"></p>
+  </aside>
+
+  <section>
+    <div class="panel toolbar">
+      <div class="row">
+        <span class="label">Chuyên mục</span>
+        <div class="chips" id="cats"></div>
+      </div>
+      <div class="row">
+        <span class="label">Thời gian</span>
+        <div class="segmented" id="age">
+          <button data-v="" aria-pressed="true">Mọi lúc</button>
+          <button data-v="6" aria-pressed="false">6 giờ</button>
+          <button data-v="24" aria-pressed="false">24 giờ</button>
+          <button data-v="72" aria-pressed="false">3 ngày</button>
+        </div>
+        <button class="link clear" id="clear" hidden>Xoá bộ lọc</button>
+      </div>
+    </div>
+
+    <div class="feed-head">
+      <h2>Dành cho bạn</h2>
+      <div class="mix" id="mix" hidden
+           title="Mô hình tự cân bằng giữa sở thích riêng của bạn và tin đang được nhiều người đọc. Người đọc ít thì phần xu hướng chung lớn hơn.">
+        <span>Cá nhân hoá <b id="mix-p"></b></span>
+        <span class="bar"><span class="p" id="mix-bar-p"></span><span class="g" id="mix-bar-g"></span></span>
+        <span>Xu hướng chung <b id="mix-g"></b></span>
+      </div>
+    </div>
+    <p class="hint" id="new-user-hint" hidden>Bạn chưa đọc tin nào. Chọn vài chuyên mục ở trên, hoặc bấm <b>Đọc</b> một tin để gợi ý bắt đầu theo sở thích của bạn.</p>
+    <p class="notice" id="relaxed" hidden></p>
+    <ol class="rec-list" id="recs"></ol>
   </section>
-  <section class="history"><h2>Lịch sử đọc</h2><div id="history"></div></section>
 </main>
+<div class="toast" id="toast" hidden></div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const get = (url) => fetch(url).then((r) => r.json());
-const user = () => $("user").value;
-const chosen = () => [...document.querySelectorAll("#cats input:checked")].map((el) => el.value);
+const get = (url) => fetch(url).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); });
 
-function card(n, full) {
-  const because = (n.because || []).length
-    ? `<p class="because">Vì bạn đã đọc: ${n.because.map((t) => `“${esc(t)}”`).join(", ")}</p>` : "";
-  const alsoRead = (n.also_read || []).length
-    ? `<p class="because">Người đọc ${n.also_read.map((t) => `“${esc(t)}”`).join(", ")} cũng đọc tin này</p>` : "";
-  return `<article class="card">
-    ${n.score !== undefined ? `<span class="score">${n.score}</span>` : ""}
-    <span class="tag">${esc(n.category)} / ${esc(n.subcategory)}</span>
-    <h3>${esc(n.title)}</h3>
-    ${full ? `<p>${esc(n.abstract)}</p>${because}${alsoRead}<button data-id="${esc(n.news_id)}">Đọc tin này</button>` : ""}
-  </article>`;
+// Tên tiếng Việt của các chuyên mục MIND
+const VI = {
+  news: "Thời sự", sports: "Thể thao", finance: "Tài chính", travel: "Du lịch", video: "Video",
+  lifestyle: "Đời sống", foodanddrink: "Ẩm thực", weather: "Thời tiết", autos: "Xe cộ", health: "Sức khoẻ",
+  music: "Âm nhạc", tv: "Truyền hình", movies: "Phim", entertainment: "Giải trí", kids: "Thiếu nhi",
+  middleeast: "Trung Đông", northamerica: "Bắc Mỹ", games: "Trò chơi",
+};
+const HUES = [215, 145, 25, 280, 350, 190, 45, 320, 100, 0, 250, 165, 60, 300, 120, 230, 10, 75];
+const hue = {};
+const catName = (c) => VI[c] || c;
+const catStyle = (c) => `style="--h:${hue[c] ?? 220}"`;
+
+const SHOWN_CATS = 8;   // số chuyên mục hiện sẵn, phần còn lại ẩn sau nút "Thêm"
+const HIST_SHORT = 6;
+const state = { cats: new Set(), age: "", allCats: [], showAllCats: false, histAll: false, history: [], seq: 0 };
+const user = () => $("user").value;
+
+function renderCats() {
+  const list = state.showAllCats ? state.allCats : state.allCats.slice(0, SHOWN_CATS);
+  const extra = state.allCats.length - SHOWN_CATS;
+  $("cats").innerHTML = list.map((c) =>
+    `<button class="chip" data-c="${esc(c)}" aria-pressed="${state.cats.has(c)}" ${catStyle(c)}>${esc(catName(c))}</button>`).join("")
+    + (extra > 0 ? `<button class="chip more" data-more>${state.showAllCats ? "Thu gọn" : `+${extra} khác`}</button>` : "");
+  $("clear").hidden = !state.cats.size && !state.age;
 }
 
-async function refresh() {
-  const u = encodeURIComponent(user());
-  const params = new URLSearchParams({ user_id: user(), k: "10", categories: chosen().join(",") });
-  if ($("age").value) params.set("max_age_hours", $("age").value);
-  const [rec, history] = await Promise.all([get(`/api/recommend?${params}`), get(`/api/history?user_id=${u}`)]);
-  $("recs").innerHTML = rec.items.map((n) => card(n, true)).join("") || '<p class="muted">Không có tin nào</p>';
-  $("pop").textContent = rec.popularity_weight == null ? "" : `· trọng số độ phổ biến ${(rec.popularity_weight * 100).toFixed(0)}%`;
-  $("relaxed").hidden = !rec.relaxed.length;
-  $("relaxed").textContent = rec.relaxed.length
-    ? `Không đủ tin thoả mọi yêu cầu, hệ thống đã nới lỏng ràng buộc: ${rec.relaxed.join(", ")}.` : "";
-  $("history").innerHTML = history.map((n) => card(n, false)).join("") || '<p class="muted">Chưa có lịch sử</p>';
-  $("new-user-hint").hidden = history.length > 0;
+function renderProfile() {
+  const h = state.history;
+  $("hist-count").textContent = h.length ? `${h.length >= 200 ? "200+" : h.length} tin đã đọc` : "";
+  const counts = {};
+  h.forEach((n) => { counts[n.category] = (counts[n.category] || 0) + 1; });
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  $("interest").innerHTML = top.length
+    ? top.map(([c, k]) => {
+        const pct = Math.round((100 * k) / h.length);
+        return `<div class="interest-row" ${catStyle(c)}><span class="name">${esc(catName(c))}</span>
+          <span class="bar"><span style="width:${pct}%"></span></span><span class="pct">${pct}%</span></div>`;
+      }).join("")
+    : `<p class="empty">Chưa có lịch sử đọc.</p>`;
+  const shown = state.histAll ? h.slice(0, 30) : h.slice(0, HIST_SHORT);
+  $("history").innerHTML = shown.map((n) =>
+    `<li ${catStyle(n.category)}><span class="dot"></span><span class="t" title="${esc(n.title)}">${esc(n.title)}</span></li>`).join("");
+  $("more-hist").hidden = h.length <= HIST_SHORT;
+  $("more-hist").textContent = state.histAll ? "Thu gọn" : "Xem thêm";
+}
+
+function whyBlock(n) {
+  const parts = [];
+  if ((n.because || []).length)
+    parts.push(`<p>Giống các tin bạn đã đọc</p><ul>${n.because.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`);
+  if ((n.also_read || []).length)
+    parts.push(`<p>Người đọc các tin này cũng đọc tin này</p><ul>${n.also_read.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`);
+  return parts.length
+    ? `<details class="why"><summary>Vì sao gợi ý tin này?</summary><div class="why-body">${parts.join("")}</div></details>` : "";
+}
+
+function recItem(n, i) {
+  return `<li class="panel rec">
+    <div class="rank">${i + 1}</div>
+    <div>
+      <span class="cat" ${catStyle(n.category)}>${esc(catName(n.category))}</span>
+      <h3>${esc(n.title)}</h3>
+      ${n.abstract ? `<p class="abstract">${esc(n.abstract)}</p>` : ""}
+      ${whyBlock(n)}
+    </div>
+    <button class="read" data-id="${esc(n.news_id)}">Đọc</button>
+  </li>`;
+}
+
+function skeleton(k = 4) {
+  $("recs").innerHTML = Array.from({ length: k }, () =>
+    `<li class="panel rec skeleton"><div></div><div><div class="line w1"></div><div class="line w2"></div><div class="line w3"></div></div><div></div></li>`).join("");
+}
+
+function setMix(eta) {
+  $("mix").hidden = eta == null;
+  if (eta == null) return;
+  const g = Math.round(eta * 100), p = 100 - g;
+  $("mix-p").textContent = `${p}%`;
+  $("mix-g").textContent = `${g}%`;
+  $("mix-bar-p").style.width = `${p}%`;
+  $("mix-bar-g").style.width = `${g}%`;
+}
+
+async function refresh({ quiet = false } = {}) {
+  const seq = ++state.seq;   // bỏ qua kết quả cũ nếu người dùng đổi lựa chọn trong lúc đang tải
+  if (!quiet) skeleton();
+  const params = new URLSearchParams({ user_id: user(), k: "10", categories: [...state.cats].join(",") });
+  if (state.age) params.set("max_age_hours", state.age);
+  try {
+    const [rec, history] = await Promise.all([
+      get(`/api/recommend?${params}`), get(`/api/history?user_id=${encodeURIComponent(user())}&limit=200`)]);
+    if (seq !== state.seq) return;
+    state.history = history;
+    renderProfile();
+    $("recs").innerHTML = rec.items.map(recItem).join("") || `<li class="panel rec"><div></div><p class="empty">Không có tin nào phù hợp.</p></li>`;
+    setMix(rec.popularity_weight);
+    $("relaxed").hidden = !rec.relaxed.length;
+    $("relaxed").textContent = rec.relaxed.length
+      ? `Không đủ tin thoả mọi bộ lọc, nên đã nới lỏng: ${rec.relaxed.join(", ")}.` : "";
+    $("new-user-hint").hidden = history.length > 0;
+  } catch (e) {
+    if (seq === state.seq) $("recs").innerHTML = `<li class="panel rec"><div></div><p class="empty">Không tải được gợi ý (${esc(e.message)}). Kiểm tra server rồi tải lại trang.</p></li>`;
+  }
+}
+
+let toastTimer;
+function toast(msg) {
+  $("toast").textContent = msg;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 2500);
 }
 
 $("recs").addEventListener("click", async (e) => {
-  const id = e.target.dataset.id;
-  if (!id) return;
-  e.target.disabled = true;
+  const btn = e.target.closest(".read");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Đã đọc ✓";
+  btn.closest(".rec").classList.add("done");
   await fetch("/api/click", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ user_id: user(), news_id: id }) });
+    body: JSON.stringify({ user_id: user(), news_id: btn.dataset.id }) });
+  toast("Đã thêm vào lịch sử đọc. Gợi ý được cập nhật.");
+  setTimeout(() => refresh({ quiet: true }), 450);
+});
+
+$("cats").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.more !== undefined) { state.showAllCats = !state.showAllCats; renderCats(); return; }
+  const c = b.dataset.c;
+  state.cats.has(c) ? state.cats.delete(c) : state.cats.add(c);
+  renderCats();
   refresh();
 });
 
-(async () => {
-  const [info, users, cats] = await Promise.all([get("/api/info"), get("/api/users"), get("/api/categories")]);
-  $("method").textContent = `${info.method} · ${info.num_news.toLocaleString()} tin`;
-  $("user").insertAdjacentHTML("beforeend",
-    users.map((u) => `<option value="${esc(u.user_id)}">${esc(u.user_id)} (${u.history_len} tin đã đọc)</option>`).join(""));
-  $("user").selectedIndex = users.length ? 1 : 0;
-  $("cats").innerHTML = cats.map((c) =>
-    `<label class="chip"><input type="checkbox" value="${esc(c.name)}"> ${esc(c.name)}</label>`).join("");
-  $("user").addEventListener("change", refresh);
-  $("cats").addEventListener("change", refresh);
-  $("age").addEventListener("change", refresh);
+$("age").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  state.age = b.dataset.v;
+  $("age").querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x === b));
+  renderCats();
   refresh();
+});
+
+$("clear").addEventListener("click", () => {
+  state.cats.clear();
+  state.age = "";
+  $("age").querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", x.dataset.v === ""));
+  renderCats();
+  refresh();
+});
+
+$("more-hist").addEventListener("click", () => { state.histAll = !state.histAll; renderProfile(); });
+$("user").addEventListener("change", () => { state.histAll = false; refresh(); });
+
+(async () => {
+  skeleton();
+  try {
+    const [info, users, cats] = await Promise.all([get("/api/info"), get("/api/users"), get("/api/categories")]);
+    $("method").textContent = `Mô hình: ${info.method} · ${info.num_news.toLocaleString("vi-VN")} tin`;
+    state.allCats = cats.map((c) => c.name);
+    state.allCats.forEach((c, i) => { hue[c] = HUES[i % HUES.length]; });
+    $("user").insertAdjacentHTML("beforeend",
+      users.map((u) => `<option value="${esc(u.user_id)}">${esc(u.user_id)} · ${u.history_len} tin đã đọc</option>`).join(""));
+    $("user").selectedIndex = users.length ? 1 : 0;
+    renderCats();
+    refresh();
+  } catch (e) {
+    $("recs").innerHTML = `<li class="panel rec"><div></div><p class="empty">Không kết nối được server (${esc(e.message)}).</p></li>`;
+  }
 })();
 </script>
 </body>

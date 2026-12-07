@@ -16,7 +16,7 @@ from sklearn.preprocessing import normalize
 from tqdm import tqdm
 
 from newsrec.data import MindData
-from newsrec.evaluate import metrics_report, print_report, save_run
+from newsrec.evaluate import dev_report, print_report, save_run
 
 
 def popularity_scores(data, beh):
@@ -66,7 +66,7 @@ def main():
     for name in args.only or BASELINES:
         method, fn = BASELINES[name]
         scores = fn(data, dev)
-        report = metrics_report(dev, scores)
+        report = dev_report(dev, scores)
         print_report(name, report)
         save_run(f"{args.runs_dir}/{name}", name, method, report, scores)
 

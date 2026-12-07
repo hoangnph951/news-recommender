@@ -16,11 +16,24 @@ TIME_FORMAT = "%m/%d/%Y %I:%M:%S %p"
 _TOKEN_RE = re.compile(r"\w+")
 
 
-def _read_tsv(path, columns):
+def _read_tsv(path, columns, **kwargs):
     return pd.read_csv(
         path, sep="\t", header=None, names=columns,
-        quoting=csv.QUOTE_NONE, dtype=str, keep_default_na=False,
+        quoting=csv.QUOTE_NONE, dtype=str, keep_default_na=False, **kwargs,
     )
+
+
+def read_behavior_users_times(path):
+    """Chỉ đọc cột user_id và time của behaviors.tsv (nhẹ, dùng cho lượt quét đầu)."""
+    df = _read_tsv(path, BEHAVIOR_COLUMNS, usecols=["user_id", "time"])
+    df["time"] = pd.to_datetime(df["time"], format=TIME_FORMAT)
+    return df
+
+
+def iter_behaviors_raw(path, chunksize=200_000):
+    """Đọc behaviors.tsv theo từng khúc, các cột vẫn là chuỗi gốc (chưa tách). Dùng cho MIND-large: tách sẵn cả
+    tập thành list chuỗi Python tốn hơn 30 GB RAM."""
+    yield from _read_tsv(path, BEHAVIOR_COLUMNS, chunksize=chunksize)
 
 
 def read_news(path):

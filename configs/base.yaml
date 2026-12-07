@@ -13,9 +13,11 @@ model:
     name: BAAI/bge-base-en-v1.5      # PLM 768 chiều kiểu BERT; bước chọn trên MIND-small so với bert-base, roberta-base
     fields: title_abstract          # title | title_abstract
     max_len: 48
-    finetune_layers: 2              # số tầng trên cùng chạy lại khi huấn luyện (phần dưới được cache)
+    finetune_layers: 2              # số tầng trên cùng chạy lại khi huấn luyện (phần dưới được cache); all = mọi tầng, không cache
     freeze: false                   # true = không cập nhật các tầng đó (PLM đóng băng hoàn toàn)
     cache_device: cpu               # cpu (nạp vào RAM) | mmap (đọc từ đĩa) | cuda (cần đủ VRAM)
+    grad_checkpoint: false          # true = tính lại activation các tầng PLM khi lan truyền ngược (đỡ VRAM, chậm hơn)
+    history_cache_refresh: 0        # >0: tin lịch sử dùng vector văn bản đã tính, làm mới sau mỗi N bước (SpeedyFeed)
     dropout: 0.1
     attn_hidden: 200
   glove:
@@ -32,6 +34,7 @@ model:
     reg_weight: 0.1                 # trọng số loss giữ các vector sở thích khác nhau
     recency: position               # position (embedding theo vị trí, sở thích ngắn hạn) | none
   popularity: true
+  popularity_source: clicks         # clicks (số click + số lần hiển thị) | shows (chỉ số lần hiển thị, an toàn cho tập test)
   cf: true                          # lọc cộng tác item-based trên đồ thị đồng-click (L2)
   recent_sim: 5                     # số tin vừa đọc để tính độ giống với ứng viên, hệ số có dấu (0 = tắt)
   max_history: 50
@@ -57,9 +60,13 @@ train:
   eval_every: 20000                 # đánh giá trên tập con dev mỗi N bước (0 = chỉ cuối epoch)
   eval_subset: 50000
   time_limit_hours: 10.5
+  save_every: 0                     # lưu last.pt mỗi N bước (0 = chỉ khi hết giờ và cuối epoch)
+  save_every_minutes: 0             # hoặc mỗi N phút (0 = tắt)
+  final_eval_hours: 0               # thời gian dự trù cho đánh giá cuối; không đủ thì để sang lần chạy sau
   max_train_samples: null           # giới hạn số mẫu train (chạy thử / ablation nhanh)
 
 eval:
   batch_size: 256
   news_batch_size: 1024
   predict_test: false
+  select_frac: 0.5                  # dev chia theo thời gian: phần đầu để chọn checkpoint/cấu hình, phần sau để báo cáo
