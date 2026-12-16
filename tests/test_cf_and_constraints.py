@@ -1,8 +1,7 @@
-"""Lọc cộng tác item-based (đồ thị đồng-click) và gợi ý dựa trên ràng buộc trong demo."""
+"""Lọc cộng tác item-based trong mô hình (đồ thị đồng-click) và gợi ý dựa trên ràng buộc của demo."""
 import numpy as np
 import pytest
 import torch
-from fastapi.testclient import TestClient
 
 from newsrec.model import CoClick, build_model
 from newsrec.preprocess import build_coclick, build_coclick_snapshots, user_sequences
@@ -85,31 +84,19 @@ def test_model_with_and_without_cf(cfg, data):
     assert build_model(cfg, data).coclick is None
 
 
-@pytest.fixture
-def client(data_dir, tmp_path, monkeypatch):
-    import app.main as main
+def test_constraints_filter_then_relax_age_before_category():
+    """Gợi ý dựa trên ràng buộc (slide L5): giữ tin thoả điều kiện; không đủ thì nới độ mới trước, rồi chuyên mục."""
+    from types import SimpleNamespace
 
-    monkeypatch.setenv("NEWSREC_DATA", str(data_dir))
-    monkeypatch.setenv("NEWSREC_RUN", str(tmp_path / "missing"))
-    monkeypatch.setenv("NEWSREC_FEEDBACK", str(tmp_path / "feedback.db"))
-    main.get_recommender.cache_clear()
-    yield TestClient(main.app)
-    main.get_recommender.cache_clear()
+    from app.main import Recommender
 
-
-def test_constraints_filter_by_category(client):
-    cats = client.get("/api/categories").json()
-    assert {c["name"] for c in cats} == {"sports", "finance", "tech"}
-    rec = client.get("/api/recommend", params={"user_id": "__new__", "k": 5, "categories": "tech"}).json()
-    assert len(rec["items"]) == 5 and {i["category"] for i in rec["items"]} == {"tech"}
-    assert rec["relaxed"] == []
-
-
-def test_constraints_are_relaxed_when_not_enough_news(client):
-    # chỉ có 10 tin công nghệ: đòi 15 tin thì phải nới ràng buộc chuyên mục
-    rec = client.get("/api/recommend", params={"user_id": "__new__", "k": 15, "categories": "tech"}).json()
-    assert len(rec["items"]) == 15 and rec["relaxed"] == ["chuyên mục"]
-    # độ mới 1 giờ quá chặt: nới độ mới trước, rồi mới đến chuyên mục
-    rec = client.get("/api/recommend", params={"user_id": "__new__", "k": 15, "categories": "tech",
-                                               "max_age_hours": 1}).json()
-    assert rec["relaxed"] == ["độ mới", "chuyên mục"]
+    ids = np.arange(20)
+    fake = SimpleNamespace(category=np.array(["tech"] * 10 + ["sports"] * 10, dtype=object),
+                           age_hours=lambda x: np.asarray(x, dtype=float))   # tin i có tuổi i giờ
+    valid = np.ones(20, dtype=bool)
+    mask, relaxed = Recommender.constrain(fake, ids, valid, 5, ["tech"], None)
+    assert mask.sum() == 10 and set(fake.category[mask]) == {"tech"} and relaxed == []
+    mask, relaxed = Recommender.constrain(fake, ids, valid, 5, ["tech"], 2)      # chỉ 3 tin tech <= 2 giờ
+    assert relaxed == ["độ mới"] and mask.sum() == 10
+    mask, relaxed = Recommender.constrain(fake, ids, valid, 15, ["tech"], 2)     # đòi 15 tin: nới cả chuyên mục
+    assert relaxed == ["độ mới", "chuyên mục"] and mask.all()

@@ -32,11 +32,12 @@ def news_vectors(model, num_news, batch_size=1024, device="cpu"):
 
 
 @torch.no_grad()
-def score_impressions(model, beh, vecs, impressions, max_history, batch_size=256):
-    """Điểm của mọi ứng viên trong các impression đã chọn (trả về mảng phẳng theo thứ tự đó)."""
+def score_impressions(model, beh, vecs, impressions, max_history, batch_size=256, return_eta=False):
+    """Điểm của mọi ứng viên trong các impression đã chọn (trả về mảng phẳng theo thứ tự đó).
+    return_eta: trả thêm cổng η của từng impression (mức dựa vào độ phổ biến), nếu mô hình có."""
     model.eval()
     device = vecs.device
-    out = []
+    out, etas = [], []
     for start in tqdm(range(0, len(impressions), batch_size), desc="scoring", leave=False):
         imps = impressions[start : start + batch_size]
         hist = torch.from_numpy(np.stack([pad_history(beh.history(i), max_history) for i in imps])).to(device)
@@ -46,9 +47,15 @@ def score_impressions(model, beh, vecs, impressions, max_history, batch_size=256
             cands[b, : lengths[b]] = torch.from_numpy(beh.candidates(i).astype(np.int64))
         cands = cands.to(device)
         time = torch.from_numpy(beh.time[imps].astype(np.int64)).to(device)
-        scores = model.score_vectors(vecs[hist], hist, vecs[cands], cands, time)["scores"].cpu().numpy()
+        res = model.score_vectors(vecs[hist], hist, vecs[cands], cands, time)
+        scores = res["scores"].cpu().numpy()
         out.extend(scores[b, : lengths[b]] for b in range(len(imps)))
-    return np.concatenate(out).astype(np.float32) if out else np.zeros(0, np.float32)
+        if return_eta and "eta" in res:
+            etas.append(res["eta"].float().cpu().numpy())
+    flat = np.concatenate(out).astype(np.float32) if out else np.zeros(0, np.float32)
+    if return_eta:
+        return flat, (np.concatenate(etas).astype(np.float32) if etas else None)
+    return flat
 
 
 def subset_ptr(beh, impressions):
@@ -156,10 +163,15 @@ def main():
     model.load_state_dict(torch.load(run / args.checkpoint, map_location=args.device)["model"])
     vecs = news_vectors(model, data.info["num_news"], device=args.device)
     dev = data.split("dev")
-    scores = score_impressions(model, dev, vecs, np.arange(len(dev)), cfg["model"]["max_history"], cfg["eval"]["batch_size"])
+    scores, eta = score_impressions(model, dev, vecs, np.arange(len(dev)), cfg["model"]["max_history"],
+                                    cfg["eval"]["batch_size"], return_eta=True)
     report = dev_report(dev, scores)
     print_report("dev (phần báo cáo)", report)
-    save_run(run, cfg["name"], cfg.get("method", cfg["name"]), report, scores)
+    old = json.loads((run / "metrics.json").read_text(encoding="utf-8")) if (run / "metrics.json").exists() else {}
+    keep = {k: v for k, v in old.items() if k not in report and k not in ("name", "method")}
+    save_run(run, cfg["name"], cfg.get("method", cfg["name"]), report, scores, keep)
+    if eta is not None:
+        np.save(run / "dev_eta.npy", eta)
     if args.test and data.has_split("test"):
         predict_test(model, data, vecs, cfg, run)
 

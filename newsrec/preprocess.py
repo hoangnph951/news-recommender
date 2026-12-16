@@ -293,6 +293,17 @@ def build(split_dirs, out_dir, max_title_len=30, min_word_freq=1, max_entities=8
     return info
 
 
+def add_glove(out_dir, glove_path):
+    """Thêm glove.npy cho dữ liệu đã tiền xử lý (dùng từ điển đã lưu trong meta.pkl), không phải xử lý lại từ đầu."""
+    out = Path(out_dir)
+    with open(out / "meta.pkl", "rb") as f:
+        vocab = pickle.load(f)["vocab"]
+    np.save(out / "glove.npy", load_glove(glove_path, vocab))
+    info = json.loads((out / "info.json").read_text(encoding="utf-8"))
+    info["glove"] = True
+    (out / "info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--raw", default="data/raw", help="thư mục chứa MIND<size>_train, _dev, _test")
@@ -303,7 +314,12 @@ def main():
     parser.add_argument("--min-word-freq", type=int, default=1)
     parser.add_argument("--max-entities", type=int, default=8)
     parser.add_argument("--glove", help="đường dẫn glove.840B.300d.txt (cho baseline NRMS-GloVe)")
+    parser.add_argument("--add-glove-only", action="store_true",
+                        help="chỉ thêm glove.npy vào dữ liệu đã tiền xử lý ở --out (cần --glove)")
     args = parser.parse_args()
+    if args.add_glove_only:
+        add_glove(args.out or f"data/processed/mind_{args.size}", args.glove)
+        return
 
     raw = Path(args.raw)
     dirs = {s: raw / f"MIND{args.size}_{s}" for s in SPLITS}

@@ -96,11 +96,15 @@ class PLMTextEncoder(nn.Module):
       * token  : fine-tune MỌI tầng (finetune_layers = "all"). Không cần cache: chạy lớp embedding (giữ cố định)
                  rồi toàn bộ các tầng transformer từ token của tin. Mỗi batch chỉ giữ tới độ dài thật dài nhất.
 
-    Cache vector lịch sử (`history_cache_refresh` > 0, ý tưởng SpeedyFeed, Xiao và cộng sự 2022): khi train, chỉ tin
-    ứng viên chạy qua PLM (có gradient); tin chỉ xuất hiện trong lịch sử lấy vector văn bản đã tính gần đây
-    (`vec_cache`, làm mới toàn bộ sau mỗi `history_cache_refresh` bước và cập nhật mỗi khi tin được tính lại).
-    Mỗi batch có ~55 tin lịch sử cho mỗi ứng viên nên cách này nhanh hơn nhiều lần, cho phép fine-tune mọi tầng
-    trên GPU nhỏ. Khi đánh giá, mọi tin luôn được tính mới.
+    Cache cho tin lịch sử (`history_cache_refresh` > 0, ý tưởng SpeedyFeed, Xiao và cộng sự 2022): khi train, tin
+    ứng viên chạy qua MỌI tầng PLM (có gradient); tin chỉ xuất hiện trong lịch sử dùng phần đã tính sẵn, làm mới
+    toàn bộ sau mỗi `history_cache_refresh` bước. Mỗi batch có ~10 tin lịch sử cho mỗi ứng viên nên cách này nhanh
+    hơn nhiều lần. Khi đánh giá, mọi tin luôn được tính mới. Hai mức:
+      * history_top_layers = 0 (v3): cache VECTOR cuối của tin lịch sử. Rẻ nhất nhưng phía lịch sử không có
+        gradient nào (cả lớp gộp token lẫn PLM chỉ học từ phía ứng viên).
+      * history_top_layers = k > 0 (v4): cache hidden state ở tầng thứ (L - k); tin lịch sử chạy lại k tầng trên
+        cùng, lớp gộp và lớp chiếu CÓ gradient (như run đầu fine-tune 2 tầng), nên hai phía học cân bằng. Cache
+        tốn số tin × max_len × hidden × 2 byte VRAM (MIND-large, 64 token: ~13 GB).
     """
 
     def __init__(self, cache, out_dim, cfg, plm_layers=None, embeddings=None, tokens=None, hidden_size=None):
@@ -122,25 +126,42 @@ class PLMTextEncoder(nn.Module):
         # Tốn thêm khoảng 1/3 thời gian của phần PLM nhưng giảm mạnh bộ nhớ khi văn bản dài và fine-tune nhiều tầng.
         self.grad_checkpoint = cfg.get("grad_checkpoint", False)
         self.refresh_every = cfg.get("history_cache_refresh", 0) or 0
+        self.top_k = int(cfg.get("history_top_layers", 0) or 0)
+        if self.top_k and (embeddings is None or not 0 < self.top_k <= len(self.layers)):
+            raise ValueError("history_top_layers cần finetune_layers=all và nhỏ hơn hoặc bằng số tầng PLM")
         self.out_dim = out_dim
-        self.vec_cache = None
+        self.vec_cache = None    # history_top_layers = 0: [số tin, out_dim]
+        self.state_cache = None  # history_top_layers = k: [số tin, max_len, hidden] fp16
 
     @property
     def num_news(self):
         return len(self.tok_input_ids) if self.embeddings is not None else self.cache.mask.shape[0]
 
+    @property
+    def ready(self):
+        return (self.state_cache if self.top_k else self.vec_cache) is not None
+
     @torch.no_grad()
     def refresh_cache(self, batch_size=512):
-        """Tính lại vector văn bản của mọi tin (chế độ eval, không gradient) vào vec_cache."""
+        """Tính lại phần cache cho mọi tin (chế độ eval, không gradient)."""
         device = self.out.weight.device
-        if self.vec_cache is None:
-            self.vec_cache = torch.zeros(self.num_news, self.out_dim, device=device)
         was_training = self.training
         self.eval()
+        if self.top_k and self.state_cache is None:
+            shape = (self.num_news, self.tok_input_ids.shape[1], self.attn.proj.in_features)
+            self.state_cache = torch.zeros(shape, dtype=torch.float16 if device.type == "cuda" else torch.float32,
+                                           device=device)
+        elif not self.top_k and self.vec_cache is None:
+            self.vec_cache = torch.zeros(self.num_news, self.out_dim, device=device)
         with torch.autocast("cuda", enabled=device.type == "cuda"):
             for start in range(0, self.num_news, batch_size):
                 ids = torch.arange(start, min(start + batch_size, self.num_news), device=device)
-                self.vec_cache[ids] = self.encode(ids).float()
+                if self.top_k:
+                    h, mask = self.embed(ids)
+                    h = self.run_layers(self.layers[: len(self.layers) - self.top_k], h, mask)
+                    self.state_cache[ids, : h.shape[1]] = h.to(self.state_cache.dtype)
+                else:
+                    self.vec_cache[ids] = self.encode(ids).float()
         self.train(was_training)
 
     def embed(self, ids):
@@ -153,21 +174,20 @@ class PLMTextEncoder(nn.Module):
         return h, mask
 
     def forward(self, ids, fresh=None):
-        """fresh: [N] bool, True = tính mới qua PLM. Mặc định (None) tính mới mọi tin."""
-        if fresh is None or self.vec_cache is None or bool(fresh.all()):
+        """fresh: [N] bool, True = tính mới qua mọi tầng PLM. Mặc định (None) tính mới mọi tin."""
+        if fresh is None or not self.ready or bool(fresh.all()):
             return self.encode(ids)
         idx_f, idx_c = fresh.nonzero().squeeze(1), (~fresh).nonzero().squeeze(1)
         vf = self.encode(ids[idx_f])
-        self.vec_cache[ids[idx_f]] = vf.detach().float()
-        vc = self.vec_cache[ids[idx_c]].to(vf.dtype)
+        if self.top_k:  # tin lịch sử: k tầng trên cùng chạy lại từ hidden state đã cache, có gradient
+            vc = self.encode_top(ids[idx_c]).to(vf.dtype)
+        else:
+            self.vec_cache[ids[idx_f]] = vf.detach().float()
+            vc = self.vec_cache[ids[idx_c]].to(vf.dtype)
         return vf.new_zeros(len(ids), vf.shape[1]).index_put((idx_f,), vf).index_put((idx_c,), vc)
 
-    def encode(self, ids):
-        device = self.out.weight.device
-        if self.embeddings is not None:
-            h, mask = self.embed(ids.to(device))
-        else:
-            h, mask = self.cache.lookup(ids, device)
+    def run_layers(self, layers, h, mask):
+        """Chạy một dãy tầng transformer trên hidden state h [N, L, H] (mask [N, L] True = token thật)."""
         h = h.float()
         if h.is_cuda and cuda_autocast_on():
             h = h.half()  # chạy fp16: activation lưu giữa các tầng (gradient checkpointing) chỉ tốn một nửa bộ nhớ
@@ -179,13 +199,51 @@ class PLMTextEncoder(nn.Module):
             out = layer(x, attention_mask=ext)
             return out[0] if isinstance(out, tuple) else out
 
-        for layer in self.layers:
+        for layer in layers:
             if self.grad_checkpoint and self.training and torch.is_grad_enabled():
                 h = checkpoint(run_layer, layer, h, use_reentrant=False)
             else:
                 h = run_layer(layer, h)
             h = h.to(ext.dtype)
+        return h
+
+    def pool(self, h, mask):
+        mask = mask.clone()
+        mask[:, 0] = True
         return self.out(self.attn(self.dropout(h), mask)[0])
+
+    def encode(self, ids):
+        device = self.out.weight.device
+        if self.embeddings is not None:
+            h, mask = self.embed(ids.to(device))
+        else:
+            h, mask = self.cache.lookup(ids, device)
+        return self.pool(self.run_layers(self.layers, h, mask), mask)
+
+    def encode_top(self, ids):
+        """Tin lịch sử (history_top_layers = k): chỉ k tầng trên cùng, từ hidden state đã cache ở tầng L - k."""
+        ids = ids.to(self.out.weight.device)
+        mask = self.tok_attention_mask[ids]
+        length = max(int(mask.sum(1).max()), 1)
+        mask = mask[:, :length]
+        h = self.state_cache[ids, :length]
+        return self.pool(self.run_layers(self.layers[len(self.layers) - self.top_k:], h, mask), mask)
+
+
+class EmbTextEncoder(nn.Module):
+    """Văn bản tin = vector của một mô hình embedding lớn (LLM, ví dụ Qwen3-Embedding-8B) tính sẵn và đóng băng,
+    qua một MLP học được. Mô hình lớn không fine-tune nổi nhưng vector của nó khác hẳn bge/E5, nên tăng độ đa
+    dạng cho ensemble (keepkeen: Qwen3-8B đóng băng đạt 69,85 AUC dev, ngang bge-base đóng băng)."""
+
+    def __init__(self, vectors, out_dim, cfg):
+        super().__init__()
+        self.register_buffer("vectors", torch.as_tensor(np.asarray(vectors), dtype=torch.float16), persistent=False)
+        dim, hidden = self.vectors.shape[1], cfg.get("hidden", 1024)
+        self.mlp = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hidden), nn.GELU(),
+                                 nn.Dropout(cfg.get("dropout", 0.1)), nn.Linear(hidden, out_dim))
+
+    def forward(self, ids, fresh=None):
+        return self.mlp(self.vectors[ids].float())
 
 
 class NewsEncoder(nn.Module):
@@ -446,6 +504,9 @@ class NewsRecModel(nn.Module):
                     extra = {"embeddings": full.embeddings, "tokens": tokenize_news(data, plm),
                              "hidden_size": full.config.hidden_size}
             text = PLMTextEncoder(plm_cache, dim, plm, layers, **extra)
+        elif with_text and m["text_encoder"] == "emb":
+            from newsrec.llm_embed import llm_vectors
+            text = EmbTextEncoder(llm_vectors(data, m["llm"]), dim, m["llm"])
         elif with_text:
             raise ValueError(f"text_encoder không hợp lệ: {m['text_encoder']}")
         views = m["views"] if with_text else [v for v in m["views"] if v != "text"]
@@ -477,7 +538,7 @@ class NewsRecModel(nn.Module):
         """
         uniq, inv = torch.unique(ids, return_inverse=True)
         cache = self.history_cache()
-        if fresh_ids is not None and cache is not None and cache.vec_cache is not None and self.training:
+        if fresh_ids is not None and cache is not None and cache.ready and self.training:
             return self.news_encoder(uniq, torch.isin(uniq, fresh_ids))[inv]
         return self.news_encoder(uniq)[inv]
 
@@ -503,6 +564,8 @@ class NewsRecModel(nn.Module):
             eta = torch.sigmoid(self.gate(torch.cat([user.float(), torch.log1p(hist_len)], dim=-1)))
             scores = (1 - eta) * scores + eta * self.popularity(cand_ids, time)
         out = {"scores": scores, "user": user}
+        if self.popularity is not None:
+            out["eta"] = eta.squeeze(-1)  # mức dựa vào độ phổ biến của từng người dùng (0: hoàn toàn cá nhân hoá)
         if reg is not None:
             out["reg"] = reg
         if return_weights:

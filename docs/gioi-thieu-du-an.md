@@ -67,6 +67,10 @@ Ngoài ra còn hai kỹ thuật phụ:
 
 Chạy bằng `uvicorn app.main:app`, mở http://127.0.0.1:8000. Trong demo bạn có thể:
 
+- Bấm "Lấy tin mới" để tải bài vừa đăng từ các báo tiếng Anh và được gợi ý ngay trên các bài đó.
+- Gõ từ khoá để tìm bài (BM25, tô sáng từ khoá), rồi xếp kết quả theo độ liên quan, theo "Hợp với bạn" (mô hình gợi ý chấm lại các bài khớp) hoặc theo độ mới.
+- Có số liệu mô phỏng (lượt đọc, tin đang nổi, "người đọc cũng đọc", nút đẩy tin nóng), luôn gắn nhãn "mô phỏng" và nằm ngoài mô hình đã đánh giá; thanh trượt "Ưu tiên tin đang nổi" về 0% thì xếp hạng chỉ theo mô hình.
+- Có hồ sơ mẫu (NBA, nhà đầu tư, mê xe, chính trị) và chọn chủ đề cho người dùng mới. Kịch bản trình bày ở `docs/kich-ban-demo.md`.
 - Chọn một user (hoặc "user mới" để xem cold-start).
 - Chọn chuyên mục quan tâm và độ mới của bài. Nếu không đủ bài thoả điều kiện, hệ thống tự nới lỏng
   và báo lại điều kiện nào đã bị nới.
@@ -74,8 +78,11 @@ Chạy bằng `uvicorn app.main:app`, mở http://127.0.0.1:8000. Trong demo b�
 - Bấm đọc một bài, gợi ý sẽ cập nhật theo. Click được lưu vào SQLite.
 - Mở trang `/results` để xem bảng kết quả của các lần chạy.
 
-Giới hạn hiện tại: demo chỉ gợi ý trong số bài của MIND vì vector các bài đã được tính sẵn. Thêm một bài
-hoàn toàn mới (tin chưa có trong dữ liệu) cần viết thêm phần mã hoá bài tại chỗ.
+Bài mới được mã hoá tại chỗ bằng chính news encoder đã huấn luyện. Vì chưa có ai đọc chúng, hệ thống xếp hạng
+chỉ theo nội dung (tiêu đề, tóm tắt, chuyên mục so với các tin bạn đã đọc), không dùng độ phổ biến và đồng-click.
+
+Giới hạn hiện tại: chỉ dùng báo tiếng Anh vì mô hình huấn luyện trên tiếng Anh, và chuyên mục của bài mới được gán
+theo thẻ và đường dẫn của bài khi có, không có thì theo nguồn cấp RSS (ABC, CBS, BBC chỉ có nhãn chung).
 
 ## 6. Công nghệ
 

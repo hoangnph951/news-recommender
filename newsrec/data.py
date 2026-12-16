@@ -102,6 +102,20 @@ class MindData:
         return self._splits[name]
 
 
+def concat_behaviors(a, b):
+    """Nối hai tập hành vi (ví dụ train + dev để train bản cuối trên mọi dữ liệu có nhãn trước tuần test)."""
+    return Behaviors(
+        impression_id=np.concatenate([a.impression_id, b.impression_id]),
+        user=np.concatenate([a.user, b.user]),
+        time=np.concatenate([a.time, b.time]),
+        hist_ptr=np.concatenate([a.hist_ptr, b.hist_ptr[1:] + a.hist_ptr[-1]]),
+        hist=np.concatenate([a.hist, b.hist]),
+        cand_ptr=np.concatenate([a.cand_ptr, b.cand_ptr[1:] + a.cand_ptr[-1]]),
+        cand=np.concatenate([a.cand, b.cand]),
+        label=np.concatenate([a.label, b.label]),
+    )
+
+
 def pad_history(history, max_len):
     """Giữ max_len tin gần nhất, pad 0 vào bên trái."""
     out = np.zeros(max_len, dtype=np.int64)

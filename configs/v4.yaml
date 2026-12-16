@@ -1,0 +1,13 @@
+# v4: sửa điểm yếu của v3 (xem notebooks/kaggle_v4.ipynb). Dành cho GPU lớn (RTX Pro 6000 96 GB).
+# Mô hình đơn v3 (bge fine-tune mọi tầng) đạt ~69-70 AUC dev, thấp hơn bản tương tự của keepkeen (71,11). Nghi
+# vấn chính: v3 cache VECTOR cuối của tin lịch sử nên phía lịch sử không có gradient (lớp gộp token và PLM chỉ học
+# từ phía ứng viên). v4 cache hidden state ở tầng 10/12; tin lịch sử chạy lại 2 tầng trên cùng + lớp gộp CÓ gradient
+# (giống run đầu fine-tune 2 tầng), tin ứng viên vẫn chạy qua mọi tầng. Cache làm mới mỗi 1.000 bước (rẻ: ~10 giây).
+# Lịch sử 50 tin như keepkeen (100 tin làm phần lịch sử có gradient đắt gấp đôi).
+base: v3.yaml
+name: v4_bge
+model:
+  max_history: 50
+  plm:
+    history_top_layers: 2
+    history_cache_refresh: 1000

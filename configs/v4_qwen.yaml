@@ -1,0 +1,16 @@
+# v4: nhánh mô hình embedding lớn đóng băng (Qwen3-Embedding-8B), để tăng độ đa dạng cho tầng xếp hạng LightGBM.
+# Vector văn bản tính một lần (newsrec/llm_embed.py, ~20-40 phút trên GPU lớn), sau đó chỉ train MLP + user encoder
+# nên rất nhanh; vì vậy train 2 epoch. keepkeen: Qwen3-8B đóng băng 69,85 AUC dev.
+base: v3.yaml
+name: v4_qwen
+model:
+  text_encoder: emb
+  max_history: 50
+  llm:
+    name: Qwen/Qwen3-Embedding-8B
+    max_len: 96
+    batch_size: 128
+    hidden: 1024
+    dropout: 0.1
+train:
+  epochs: 2

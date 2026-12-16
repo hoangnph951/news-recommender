@@ -15,68 +15,136 @@
 <main class="page">
   <div class="page-head">
     <h1>Kết quả thực nghiệm</h1>
-    <p>Đánh giá trên tập dev MIND: mỗi lượt hiển thị, mô hình xếp hạng toàn bộ tin ứng viên. Đơn vị: %.
-      Dòng NRMS là kết quả công bố trên tập test MIND-large (Wu và cộng sự, 2020), chỉ để tham chiếu.</p>
+    <p>Mọi số đều tính trên phần báo cáo của tập dev MIND: nửa sau theo thời gian, không dùng cho bước chọn nào
+      (nửa đầu dùng để chọn checkpoint). Đơn vị: %. Số sau dấu ± là độ lệch chuẩn giữa các seed.</p>
   </div>
 
-  <div class="stats" id="stats"></div>
+  <div class="kpis" id="stats"></div>
 
   <div class="panel">
+    <div class="table-head"><h2 id="main-title">Hệ thống chính (MIND-large)</h2></div>
+    <div class="table-wrap"><table id="main-table"></table></div>
+    <p class="chart-note">Dòng NRMS là kết quả công bố trên tập test MIND-large (Wu và cộng sự, 2020). Tập test khác tập dev
+      nên dòng này chỉ để tham chiếu, không phải phép so sánh trực tiếp.</p>
+  </div>
+
+  <div class="panel chart" id="abl-chart-panel">
     <div class="table-head">
-      <h2 id="table-title">Tất cả mô hình</h2>
+      <h2 id="chart-title">Ablation (MIND-small)</h2>
+      <div class="segmented" id="metrics" aria-label="Độ đo"></div>
+    </div>
+    <div class="plot wide" id="plot"></div>
+    <p class="chart-note">Mỗi dòng bỏ (hoặc thay) một thành phần của hệ thống đầy đủ rồi huấn luyện lại. Vạch đứt: hệ thống đầy đủ.
+      Chấm nằm bên trái vạch: bỏ thành phần đó làm mô hình kém đi. Trục không bắt đầu từ 0.</p>
+  </div>
+
+  <div class="panel" id="abl-table-panel">
+    <div class="table-head">
+      <h2>Ablation theo nhóm người dùng</h2>
       <div class="segmented" id="tabs"></div>
     </div>
-    <div class="table-wrap"><table id="table"></table></div>
+    <div class="table-wrap"><table id="abl-table"></table></div>
   </div>
 
   <details class="panel glossary">
     <summary>Các độ đo nghĩa là gì?</summary>
     <dl>
-      <dt>AUC</dt><dd>Xác suất một tin được click xếp trên một tin không được click. 50% là đoán ngẫu nhiên.</dd>
-      <dt>MRR</dt><dd>Trung bình của 1 / vị trí tin được click đầu tiên. Tin click nằm ở đầu danh sách thì MRR cao.</dd>
+      <dt>AUC</dt><dd>Xác suất một tin được click xếp trên một tin không được click trong cùng lượt hiển thị. 50% là đoán ngẫu nhiên.</dd>
+      <dt>MRR</dt><dd>Trung bình của 1 / vị trí các tin được click. Tin click nằm ở đầu danh sách thì MRR cao.</dd>
       <dt>nDCG@5</dt><dd>Chất lượng của 5 vị trí đầu, tính cả thứ tự: tin click càng ở trên càng được điểm cao.</dd>
       <dt>nDCG@10</dt><dd>Như nDCG@5 nhưng xét 10 vị trí đầu.</dd>
-      <dt>Nhóm user</dt><dd>"Đã có trong train": user xuất hiện trong dữ liệu huấn luyện. "User mới": chưa từng xuất hiện.</dd>
+      <dt>Nhóm người dùng</dt><dd>"Đã có trong train": người dùng xuất hiện trong dữ liệu huấn luyện. "Người dùng mới": chưa từng xuất hiện.</dd>
     </dl>
   </details>
 </main>
 
 <script>
 const NAMES = ["AUC", "MRR", "nDCG@5", "nDCG@10"];
-const LABELS = { overall: "Tổng thể", overlap: "User đã có trong train", unseen: "User mới" };
-const REF = { overall: [67.76, 33.05, 35.94, 41.63], overlap: [68.23, 33.05, 36.03, 41.74], unseen: [67.41, 33.05, 35.88, 41.55] };
+const LABELS = { overall: "Tổng thể", overlap: "Người dùng đã có trong train", unseen: "Người dùng mới" };
+const REF = [67.76, 33.05, 35.94, 41.63];  // NRMS công bố trên tập test MIND-large, nhóm tổng thể
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const pct = (v) => (100 * v).toFixed(2);
-let data, group = "overall";
+const vn = (v, d = 2) => v.toFixed(d).replace(".", ",");
+// Chênh lệch theo điểm %, làm tròn trước khi lấy dấu để không hiện "-0,00"
+const delta = (a, b) => { const d = Math.round(10000 * (a - b)) / 100; return `${d > 0 ? "+" : ""}${vn(d === 0 ? 0 : d)}`; };
+const cell = (m, s, n) => `${vn(100 * m)}${n > 1 ? ` <span class="sd">± ${vn(100 * s)}</span>` : ""}`;
+let data, group = "overall", metric = 0;
+
+function renderMain() {
+  const r = data.main[0];
+  if (!r) {
+    document.getElementById("stats").innerHTML = "";
+    document.getElementById("main-table").innerHTML = `<tbody><tr><td class="sd">Chưa có run hệ thống chính (runs/full_seed*)</td></tr></tbody>`;
+    return;
+  }
+  document.getElementById("main-title").textContent = `Hệ thống chính (MIND-large, ${r.n} seed)`;
+  document.getElementById("stats").innerHTML = NAMES.map((k, i) => {
+    const [m, s] = r.overall[k], d = 100 * m - REF[i];
+    return `<div class="panel stat"><div class="k">${k}</div><div class="v">${vn(100 * m)}</div>
+      <div class="d">${r.n > 1 ? `± ${vn(100 * s)} · ` : ""}${d >= 0 ? "+" : ""}${vn(d)} so với NRMS</div></div>`;
+  }).join("");
+  const rows = data.groups.map((g) => `<tr><td>${LABELS[g]}</td>${NAMES.map((k) => `<td>${cell(...r[g][k], r.n)}</td>`).join("")}</tr>`);
+  document.getElementById("main-table").innerHTML =
+    `<thead><tr><th>Nhóm</th>${NAMES.map((k) => `<th>${k}</th>`).join("")}</tr></thead>
+     <tbody>${rows.join("")}
+     <tr class="ref"><td>NRMS (tham chiếu, tập test, tổng thể)</td>${REF.map((v) => `<td>${vn(v)}</td>`).join("")}</tr></tbody>`;
+}
+
+const reference = () => data.ablation.find((r) => r.name === "abl_reference");
+
+// Biểu đồ chấm của ablation cho một độ đo, sắp từ cao xuống thấp; vạch đứt là hệ thống đầy đủ
+function renderChart() {
+  document.getElementById("metrics").innerHTML = NAMES.map((k, i) =>
+    `<button data-m="${i}" aria-pressed="${i === metric}">${k}</button>`).join("");
+  const key = NAMES[metric], ref = reference();
+  const rows = data.ablation.filter((r) => r !== ref).map((r) => ({ name: r.method, v: 100 * r.overall[key][0],
+    d: delta(r.overall[key][0], ref.overall[key][0]) }))
+    .filter((r) => Number.isFinite(r.v)).sort((a, b) => b.v - a.v);
+  const refV = 100 * ref.overall[key][0];
+  document.getElementById("chart-title").textContent =
+    `Ablation (MIND-small, ${ref.n} seed): ${key} của hệ thống đầy đủ ${vn(refV)}`;
+  const all = [...rows.map((r) => r.v), refV];
+  const lo = Math.floor((Math.min(...all) - 1) / 2) * 2, hi = Math.ceil((Math.max(...all) + 1) / 2) * 2;
+  const x = (v) => (100 * (v - lo)) / (hi - lo);
+  const step = hi - lo > 12 ? 4 : 2, ticks = [];
+  for (let t = lo; t <= hi; t += step) ticks.push(t);
+  document.getElementById("plot").innerHTML = rows.map((r) =>
+    `<div class="dot-row" title="${esc(r.name)}: ${key} ${vn(r.v)} (${r.d})">
+      <span class="name">${esc(r.name)}</span>
+      <span class="track"><span class="ref-line" style="left:${x(refV)}%"></span><span class="mark" style="left:${x(r.v)}%"></span></span>
+      <span class="val">${r.d}</span></div>`).join("")
+    + `<div class="dot-row axis-row"><span></span><span class="track">${ticks.map((t) =>
+      `<span class="tick" style="left:${x(t)}%">${t}</span>`).join("")}</span><span></span></div>`;
+}
+
+function renderAblation() {
+  document.getElementById("tabs").innerHTML = data.groups.map((g) =>
+    `<button data-g="${g}" aria-pressed="${g === group}">${LABELS[g]}</button>`).join("");
+  const ref = reference();
+  const rows = [...data.ablation].sort((a, b) => b[group].AUC[0] - a[group].AUC[0]);
+  const body = rows.map((r) => {
+    return `<tr class="${r === ref ? "self" : ""}"><td>${esc(r.method)} <span class="sd">(${r.n} seed)</span></td>
+      ${NAMES.map((k) => `<td>${cell(...r[group][k], r.n)}</td>`).join("")}
+      <td>${r === ref ? "" : delta(r[group].AUC[0], ref[group].AUC[0])}</td></tr>`;
+  }).join("");
+  document.getElementById("abl-table").innerHTML =
+    `<thead><tr><th>Biến thể</th>${NAMES.map((k) => `<th>${k}</th>`).join("")}<th>Chênh AUC</th></tr></thead><tbody>${body}</tbody>`;
+}
 
 function render() {
-  document.getElementById("tabs").innerHTML = data.groups.map((g) =>
-    `<button data-g="${g}" aria-pressed="${g === group}">${LABELS[g] || g}</button>`).join("");
-  const rows = data.rows;
-  const best = NAMES.map((k) => Math.max(...rows.map((r) => r[group][k][0])));
-
-  // Thẻ tóm tắt: mô hình có AUC cao nhất, so với NRMS tham chiếu
-  const top = rows.length ? rows.reduce((a, b) => (b[group].AUC[0] > a[group].AUC[0] ? b : a)) : null;
-  document.getElementById("stats").innerHTML = top ? NAMES.map((k, i) => {
-    const v = 100 * top[group][k][0], d = v - REF[group][i];
-    return `<div class="panel stat"><div class="k">${k}</div><div class="v">${v.toFixed(2)}</div>
-      <div class="d">${d >= 0 ? "+" : ""}${d.toFixed(2)} so với NRMS</div></div>`;
-  }).join("") : "";
-  document.getElementById("table-title").textContent = top ? `Tốt nhất: ${top.method}` : "Tất cả mô hình";
-
-  const body = rows.map((r) => `<tr><td>${esc(r.method)}${r.n > 1 ? ` <span class="sd">(${r.n} seed)</span>` : ""}</td>${NAMES.map((k, i) => {
-    const [m, s] = r[group][k];
-    return `<td class="${m === best[i] ? "best" : ""}">${pct(m)}${r.n > 1 ? ` <span class="sd">± ${pct(s)}</span>` : ""}</td>`;
-  }).join("")}</tr>`).join("");
-  document.getElementById("table").innerHTML =
-    `<thead><tr><th>Mô hình</th>${NAMES.map((k) => `<th>${k}</th>`).join("")}</tr></thead>
-     <tbody>${body || `<tr><td colspan="5" class="sd">Chưa có run nào trong thư mục runs/</td></tr>`}
-     <tr class="ref"><td>NRMS (tham chiếu, MIND-large test)</td>${REF[group].map((v) => `<td>${v.toFixed(2)}</td>`).join("")}</tr></tbody>`;
+  renderMain();
+  const has = data.ablation.length && reference();
+  document.getElementById("abl-chart-panel").hidden = !has;
+  document.getElementById("abl-table-panel").hidden = !has;
+  if (has) { renderChart(); renderAblation(); }
 }
 
 document.getElementById("tabs").addEventListener("click", (e) => {
   const b = e.target.closest("button");
-  if (b) { group = b.dataset.g; render(); }
+  if (b) { group = b.dataset.g; renderAblation(); }
+});
+document.getElementById("metrics").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b) { metric = Number(b.dataset.m); renderChart(); }
 });
 fetch("/api/results").then((r) => r.json()).then((d) => { data = d; render(); });
 </script>

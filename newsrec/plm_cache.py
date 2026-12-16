@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -39,9 +40,19 @@ def cache_dir(data_dir, plm_cfg):
     return root / f"{slug}_{cfg['fields']}_{cfg['max_len']}_top{cfg['finetune_layers']}"
 
 
+def plm_path(name):
+    """Đường dẫn để nạp PLM. Khi không có mạng (ví dụ Kaggle tắt Internet), đặt NEWSREC_PLM_DIR tới thư mục chứa
+    bản tải sẵn, mỗi mô hình một thư mục con tên "<tổ chức>--<tên>" (BAAI--bge-base-en-v1.5). Tên trong config
+    giữ nguyên nên tên run, cache và checkpoint không đổi."""
+    root = os.environ.get("NEWSREC_PLM_DIR")
+    if root and not Path(name).is_absolute() and (Path(root) / name.replace("/", "--")).is_dir():
+        return str(Path(root) / name.replace("/", "--"))  # tên không có tổ chức (bert-base-uncased) cũng được
+    return name
+
+
 def load_plm(name, **kwargs):
     from transformers import AutoModel
-    return AutoModel.from_pretrained(name, attn_implementation="eager", **kwargs)
+    return AutoModel.from_pretrained(plm_path(name), attn_implementation="eager", **kwargs)
 
 
 def num_finetune_layers(value, num_layers):
@@ -70,7 +81,7 @@ def tokenize_news(data, plm_cfg):
     if path.exists():
         with np.load(path) as f:
             return {k: f[k] for k in f.files}
-    tokenizer = AutoTokenizer.from_pretrained(cfg["name"])
+    tokenizer = AutoTokenizer.from_pretrained(plm_path(cfg["name"]))
     titles, abstracts = data.meta["title"], data.meta["abstract"]
     n, L = len(titles), cfg["max_len"]
     out = {"input_ids": np.zeros((n, L), np.int32), "token_type_ids": np.zeros((n, L), np.int32),
@@ -93,8 +104,12 @@ def tokenize_news(data, plm_cfg):
 
 @torch.no_grad()
 def build_cache(data, plm_cfg, device="cpu", batch_size=256):
+    """Dựng cache vào thư mục tạm rồi đổi tên: nhiều run chạy song song cùng cần một cache thì không ghi đè lên
+    nhau (run xong sau bỏ bản của mình nếu đã có bản hoàn chỉnh)."""
     cfg = {**DEFAULTS, **plm_cfg}
-    out = cache_dir(data.dir, cfg)
+    final = cache_dir(data.dir, cfg)
+    out = final.with_name(f"{final.name}.tmp{os.getpid()}")
+    shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
     model = load_plm(cfg["name"]).to(device).eval()
     num_layers = len(transformer_layers(model))
@@ -115,8 +130,14 @@ def build_cache(data, plm_cfg, device="cpu", batch_size=256):
     states.flush()
     np.save(out / "mask.npy", tokens["attention_mask"])
     (out / "meta.json").write_text(json.dumps({**cfg, "hidden_size": H, "num_layers": num_layers}, indent=2), encoding="utf-8")
-    print(f"Đã lưu cache {states.shape} vào {out}")
-    return out
+    del states
+    if (final / "meta.json").exists():  # run khác đã dựng xong trước
+        shutil.rmtree(out, ignore_errors=True)
+    else:
+        shutil.rmtree(final, ignore_errors=True)  # bản dở dang (không có meta.json) của lần chạy bị ngắt
+        out.rename(final)
+    print(f"Đã lưu cache ({n}, {L}, {H}) vào {final}")
+    return final
 
 
 class PLMCache:

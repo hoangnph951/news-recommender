@@ -125,10 +125,42 @@ python -m newsrec.analysis bootstrap runs/full_seed42 runs/nrms_glove_seed42
 uvicorn app.main:app
 ```
 
-Mở http://127.0.0.1:8000: chọn user (hoặc "user mới" để xem cold-start), chọn chuyên mục quan tâm và độ
-mới mong muốn (gợi ý dựa trên ràng buộc; hệ thống báo lại nếu phải nới lỏng), xem gợi ý kèm lý do ("Vì bạn
-đã đọc…", "Người đọc … cũng đọc tin này") và trọng số độ phổ biến, bấm đọc tin để gợi ý cập nhật. Click được lưu vào `data/feedback.db`. Trang `/results`
-hiển thị bảng kết quả của mọi run. Đổi mô hình bằng biến môi trường `NEWSREC_RUN=runs/<tên run>`.
+Mở http://127.0.0.1:8000. Demo gợi ý **bài báo mới** (lấy từ RSS) với ba mục:
+
+- **Dành cho bạn:** 10 tin theo điểm của mô hình (run trong `NEWSREC_RUN`, mặc định `runs/full_seed42`), kèm điểm, lý do
+  "Vì bạn đã đọc…" (attention) và nguồn ứng viên. Trước mô hình là tầng chọn ứng viên, sau mô hình bỏ bản tin trùng nhau và
+  tin trùng với tin vừa đọc.
+- **Khám phá:** 5 tin được đọc nhiều nhất trong 24 giờ.
+- **Từ người đọc giống bạn:** 5 tin theo lọc cộng tác dựa trên người dùng ([newsrec/usercf.py](newsrec/usercf.py)).
+
+Chỉ gợi ý tin còn sống (đăng trong 72 giờ; trên MIND 93,3% số click rơi vào tin <= 72 giờ). Có bộ lọc chuyên mục, độ mới
+(gợi ý dựa trên ràng buộc, báo lại nếu phải nới lỏng), chọn chủ đề cho người mới, 4 hồ sơ mẫu và người dùng MIND có lịch sử
+thật. Click được lưu vào `data/feedback.db`. Trang `/results` hiển thị hệ thống chính (`runs/full_seed*`) và ablation trên
+MIND-small (`runs_small/abl_*`), cùng giao thức với báo cáo. Kịch bản trình bày: [docs/kich-ban-demo.md](docs/kich-ban-demo.md).
+
+**Lấy tin mới:** bấm "Lấy tin mới" (hoặc `python -m newsrec.crawl`). Bài lấy từ RSS của các báo tiếng Anh
+([newsrec/crawl.py](newsrec/crawl.py)), rồi tải phần đầu trang bài để lấy thẻ toà soạn gắn (article:section, article:tag,
+keywords, JSON-LD) và đổi sang chuyên mục MIND; báo chặn tải trang (BBC, NY Times) thì chỉ dùng thẻ RSS và đường dẫn. Trên 722 bài đã lấy: tải được 456 trang (63%), 101 bài đổi nhãn, số bài phải
+dùng nhãn chung của nguồn cấp giảm từ 363 (50%) xuống 247 (34%). Bài được
+mã hoá bằng chính news encoder ([newsrec/encode.py](newsrec/encode.py)) và lưu ở `data/crawled/`.
+
+**Người đọc mô phỏng** ([newsrec/simulate.py](newsrec/simulate.py)). Bài mới chưa có người đọc thật, nên lượt đọc, Khám phá và
+lọc cộng tác dùng log mô phỏng ở mức từng người đọc: 2.000 người dùng MIND thật (giữ lịch sử 2019 và cơ cấu chuyên mục) mở
+trang theo giờ trong 4 ngày, thấy 12 tin còn sống và bấm với xác suất theo độ hợp chuyên mục, độ hấp dẫn của bài và tuổi bài
+(tỉ lệ click khoảng 4% như MIND). Mỗi click gắn với một người đã được hiển thị tin đó, nên các số liệu nhất quán với nhau.
+Mô hình xếp hạng không dùng log này: phần độ phổ biến của nó học trên MIND gần như chỉ đo tỉ lệ click (Spearman 0,94), mà tin
+mới có quá ít lượt hiển thị để ước lượng tỉ lệ click, nên với tin mới đầu vào độ phổ biến là hằng số.
+
+**Tầng chọn ứng viên** ([newsrec/candidates.py](newsrec/candidates.py)). Như YouTube và Twitter/X, mô hình xếp hạng không chấm
+cả kho: 4 nguồn truy xuất (500 hợp sở thích theo max tích vô hướng với 32 vector sở thích MINER, 1.000 đang nổi, 100 đọc cùng,
+100 mới nhất). Đo trên dev MIND-large (`python -m newsrec.candidates`, kết quả ở `runs/candidates.md`): 1.512 ứng viên giữ 86,0%
+số tin được click (cả kho còn sống 11.846 tin: 91,7%). Recall đo trên log nên ưu ái nguồn đang nổi (thiên lệch do hiển thị).
+
+**Quy tắc sau mô hình** ([newsrec/heuristics.py](newsrec/heuristics.py), đo bằng `python -m newsrec.heuristics`, kết quả ở
+`runs/heuristics.md`): bỏ bản tin trùng nhau (cosine giữa hai vector tin > 0,96) và tin trùng với một trong 20 tin vừa đọc nếu
+hai bài đăng cách nhau không quá 24 giờ. Trên MIND, tin trùng với tin đã đọc mà đăng cách xa thường là số sau của một chuyên mục
+định kỳ và người đọc vẫn bấm (tỉ lệ click 8,6%), nên có điều kiện 24 giờ. Phép đo thêm (chưa dùng trong demo): tin đã hiện mà
+không được bấm thì lần sau tỉ lệ click giảm từ 4,33% xuống 2,58%, và trừ điểm các tin này tăng AUC từ 71,74 lên 72,52.
 
 ## Test
 
@@ -146,6 +178,12 @@ ensemble, bootstrap và demo web.
 newsrec/
   mind.py         đọc news.tsv, behaviors.tsv, entity_embedding.vec
   preprocess.py   chuyển MIND thành mảng numpy phẳng (data/processed/mind_large)
+  crawl.py        lấy bài báo mới từ RSS cho demo
+  simulate.py     người đọc mô phỏng cho bài mới (log hiển thị và click của từng người)
+  usercf.py       lọc cộng tác dựa trên người dùng cho mục "Từ người đọc giống bạn"
+  candidates.py   tầng chọn ứng viên (4 nguồn truy xuất) và phép đo recall trên dev
+  heuristics.py   quy tắc sau mô hình (bỏ bản tin trùng, tin trùng với tin vừa đọc) và phép đo trên dev
+  encode.py       mã hoá bài mới bằng news encoder đã huấn luyện
   data.py         nạp dữ liệu, dataset sampled / listwise
   plm_cache.py    cache hidden state của PLM
   model.py        news encoder, user encoder, popularity, mô hình đầy đủ

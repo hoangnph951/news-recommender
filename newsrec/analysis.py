@@ -3,6 +3,7 @@
     python -m newsrec.analysis table                                  # bảng mean ± std theo cấu hình
     python -m newsrec.analysis ensemble runs/full_seed42 runs/full_attn_seed42 runs/recent_pop --name ens --tune
     python -m newsrec.analysis bootstrap runs/full_seed42 runs/nrms_glove_seed42
+    python -m newsrec.analysis ablation runs/abl4_reference_seed42 runs/abl4_*_seed42 --data data/processed/mind_small
 """
 import argparse
 import json
@@ -27,10 +28,15 @@ def load_runs(runs_dir="runs"):
     return runs
 
 
-def results_table(runs_dir="runs"):
-    """Gộp các seed của cùng cấu hình: trả về list dòng {name, method, n, group: {metric: (mean, std)}}."""
+def results_table(runs_dir="runs", include=None, exclude=None):
+    """Gộp các seed của cùng cấu hình: trả về list dòng {name, method, n, group: {metric: (mean, std)}}.
+    include/exclude: chỉ lấy / bỏ các run có tên bắt đầu bằng tiền tố này (ví dụ tách ablation MIND-small)."""
     by_name = defaultdict(list)
     for r in load_runs(runs_dir):
+        if r.get("dev_in_sample"):  # run train trên cả dev: độ đo dev không công bằng, chỉ dùng cho tập test
+            continue
+        if (include and not r["name"].startswith(include)) or (exclude and r["name"].startswith(exclude)):
+            continue
         by_name[r["name"]].append(r)
     rows = []
     for name, rs in by_name.items():
@@ -159,12 +165,44 @@ def bootstrap(run_a, run_b, data_dir, n=1000, seed=0):
     return result
 
 
+def ablation_table(reference, runs, data_dir, n=1000, delta_label="Đóng góp (AUC)", note=None):
+    """Bảng ablation: độ đo của từng biến thể và phần đóng góp của thành phần bị bỏ = (đầy đủ - biến thể) trên
+    nửa sau dev, kèm khoảng tin cậy 95% và p-value của paired bootstrap theo impression."""
+    ref = json.loads((Path(reference) / "metrics.json").read_text(encoding="utf-8"))
+    lines = [f"| Biến thể | AUC | MRR | nDCG@10 | {delta_label} | CI95 | p |", "|---|---|---|---|---|---|---|",
+             f"| {ref.get('method', ref['name'])} (đầy đủ) | {100 * ref['overall']['AUC']:.2f} | "
+             f"{100 * ref['overall']['MRR']:.2f} | {100 * ref['overall']['nDCG@10']:.2f} | | | |"]
+    rows = []
+    for d in runs:
+        if Path(d).resolve() == Path(reference).resolve() or not (Path(d) / "dev_scores.npy").exists():
+            continue
+        m = json.loads((Path(d) / "metrics.json").read_text(encoding="utf-8"))
+        b = bootstrap(reference, d, data_dir, n)["AUC"]
+        rows.append((b["diff"], f"| {m.get('method', m['name'])} | {100 * m['overall']['AUC']:.2f} | "
+                                f"{100 * m['overall']['MRR']:.2f} | {100 * m['overall']['nDCG@10']:.2f} | "
+                                f"{100 * b['diff']:+.2f} | [{100 * b['ci95'][0]:+.2f}, {100 * b['ci95'][1]:+.2f}] | "
+                                f"{b['p_value']:.3f} |"))
+    lines += [row for _, row in sorted(rows, key=lambda r: -r[0])]
+    note = note or ("Đóng góp dương: bỏ thành phần đó làm mô hình kém đi (thành phần có ích). "
+                    "p < 0,05: khác biệt có ý nghĩa thống kê (một phía).")
+    return "\n".join(lines) + "\n\n" + note
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("table")
     t.add_argument("--runs-dir", default="runs")
     t.add_argument("--out", default="results.md")
+    t.add_argument("--include", help="chỉ lấy run có tên bắt đầu bằng tiền tố này")
+    t.add_argument("--exclude", help="bỏ run có tên bắt đầu bằng tiền tố này")
+    a = sub.add_parser("ablation", help="bảng ablation so với bản đầy đủ, kèm paired bootstrap")
+    a.add_argument("reference")
+    a.add_argument("runs", nargs="+")
+    a.add_argument("--out", default="ablation.md")
+    a.add_argument("-n", type=int, default=1000)
+    a.add_argument("--compare", action="store_true",
+                   help="so mô hình tham chiếu với các phương pháp khác (cột: tham chiếu hơn bao nhiêu AUC)")
     e = sub.add_parser("ensemble")
     e.add_argument("runs", nargs="+")
     e.add_argument("--name", required=True)
@@ -178,17 +216,24 @@ def main():
     b.add_argument("-n", type=int, default=1000)
     r = sub.add_parser("rescore", help="tính lại metrics.json theo giao thức chia dev cho run cũ")
     r.add_argument("runs", nargs="+")
-    for p in (e, b, r):
+    for p in (e, b, r, a):
         p.add_argument("--data", default="data/processed/mind_large")
     args = parser.parse_args()
 
     if args.cmd == "table":
-        rows = results_table(args.runs_dir)
+        rows = results_table(args.runs_dir, args.include, args.exclude)
         text = "\n\n".join(f"### {g}\n\n{markdown_table(rows, g)}" for g in GROUPS)
         Path(args.out).write_text(text + "\n", encoding="utf-8")
         print(text)
     elif args.cmd == "ensemble":
         ensemble(args.runs, args.data, args.name, args.weights, args.tune, args.runs_dir, args.test)
+    elif args.cmd == "ablation":
+        text = ablation_table(args.reference, args.runs, args.data, args.n,
+                              *(("Mô hình đề xuất hơn (AUC)", "Số dương: mô hình đề xuất tốt hơn phương pháp đó. "
+                                 "p < 0,05: khác biệt có ý nghĩa thống kê (paired bootstrap một phía, nửa sau dev).")
+                                if args.compare else ()))
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(text)
     elif args.cmd == "rescore":
         rescore(args.runs, args.data)
     else:

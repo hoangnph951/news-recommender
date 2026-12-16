@@ -7,7 +7,7 @@ data:
 
 model:
   news_dim: 256
-  text_encoder: plm                 # plm | glove
+  text_encoder: plm                 # plm | glove | emb (vector LLM đóng băng, xem model.llm)
   views: [text, category, subcategory, entity]
   plm:
     name: BAAI/bge-base-en-v1.5      # PLM 768 chiều kiểu BERT; bước chọn trên MIND-small so với bert-base, roberta-base
@@ -17,9 +17,16 @@ model:
     freeze: false                   # true = không cập nhật các tầng đó (PLM đóng băng hoàn toàn)
     cache_device: cpu               # cpu (nạp vào RAM) | mmap (đọc từ đĩa) | cuda (cần đủ VRAM)
     grad_checkpoint: false          # true = tính lại activation các tầng PLM khi lan truyền ngược (đỡ VRAM, chậm hơn)
-    history_cache_refresh: 0        # >0: tin lịch sử dùng vector văn bản đã tính, làm mới sau mỗi N bước (SpeedyFeed)
+    history_cache_refresh: 0        # >0: tin lịch sử dùng phần đã tính sẵn, làm mới sau mỗi N bước (SpeedyFeed)
+    history_top_layers: 0           # >0: cache hidden state, tin lịch sử chạy lại k tầng trên cùng có gradient
     dropout: 0.1
     attn_hidden: 200
+  llm:                              # text_encoder = emb: vector của mô hình embedding lớn (newsrec/llm_embed.py)
+    name: Qwen/Qwen3-Embedding-8B
+    max_len: 96
+    batch_size: 128
+    hidden: 1024
+    dropout: 0.1
   glove:
     num_heads: 16
     head_dim: 16
@@ -64,6 +71,7 @@ train:
   save_every_minutes: 0             # hoặc mỗi N phút (0 = tắt)
   final_eval_hours: 0               # thời gian dự trù cho đánh giá cuối; không đủ thì để sang lần chạy sau
   max_train_samples: null           # giới hạn số mẫu train (chạy thử / ablation nhanh)
+  include_dev: false                # true: train trên train + dev (bản cuối cho tập test, không chọn trên dev)
 
 eval:
   batch_size: 256

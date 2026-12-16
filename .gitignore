@@ -21,3 +21,9 @@ runs_small/
 
 # Trạng thái và log của scripts/kaggle_autorun.py
 kaggle_autorun/
+
+# File lớn hoặc tài liệu không đưa lên git
+newsrec-*/
+Recsys_lecture_note.pdf
+results_final.zip
+docs/bao-cao-overleaf.zip

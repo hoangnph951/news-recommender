@@ -1,0 +1,98 @@
+% Báo cáo bài tập lớn IT4613 - Hệ gợi ý tin tức.
+% Biên dịch bằng pdfLaTeX hoặc XeLaTeX đều được.
+\documentclass[12pt,a4paper,oneside]{report}
+
+% ---------------------------------------------------------------- thông tin trang bìa (sửa ở đây)
+\newcommand{\detai}{Hệ gợi ý tin tức cá nhân hoá trên MIND}
+\newcommand{\malop}{172917}
+\newcommand{\giangvien}{PGS. TS. Nguyễn Thị Kim Anh}
+\newcommand{\nhom}{Nhóm \dots}
+\newcommand{\thoigian}{Hà Nội, 12/2026}
+
+% ---------------------------------------------------------------- phông, tiếng Việt
+% Biên dịch được bằng pdfLaTeX (mặc định của Overleaf) lẫn XeLaTeX/LuaLaTeX.
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T5]{fontenc}   % bảng mã tiếng Việt (gói vntex)
+  \usepackage[utf8]{inputenc}
+\else
+  \usepackage{fontspec}      % phông mặc định Latin Modern, có đủ dấu tiếng Việt
+\fi
+% tên các mục bằng tiếng Việt
+\renewcommand{\contentsname}{Mục lục}
+\renewcommand{\figurename}{Hình}
+\renewcommand{\tablename}{Bảng}
+\renewcommand{\chaptername}{Chương}
+\renewcommand{\appendixname}{Phụ lục}
+\renewcommand{\listfigurename}{Danh sách hình}
+% tiếng Việt không ngắt âm tiết bằng gạch nối
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+\emergencystretch=3em
+\usepackage{amsmath,amssymb}
+
+% ---------------------------------------------------------------- trình bày
+\usepackage[a4paper,left=3cm,right=2cm,top=2.5cm,bottom=2.5cm]{geometry}
+\usepackage{setspace}
+\setstretch{1.25}
+\setlength{\parskip}{0.5em}
+\setlength{\parindent}{0pt}
+\usepackage{graphicx,float,caption,booktabs,tabularx,array,enumitem}
+\captionsetup{font=small,labelfont=bf,labelsep=colon}
+\setlist{itemsep=2pt,topsep=4pt}
+\usepackage{titlesec}
+\titleformat{\chapter}{\normalfont\LARGE\bfseries}{\thechapter}{0.8em}{}
+\titlespacing*{\chapter}{0pt}{0pt}{1.2em}
+\titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{0.8em}{}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[R]{\small\nouppercase{\leftmark}}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\thepage}\renewcommand{\headrulewidth}{0pt}}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+% ---------------------------------------------------------------- trang bìa
+\begin{titlepage}
+\centering
+{\Large\bfseries ĐẠI HỌC BÁCH KHOA HÀ NỘI\par}
+\vspace{0.2cm}
+{\large TRƯỜNG CÔNG NGHỆ THÔNG TIN VÀ TRUYỀN THÔNG\par}
+\vspace{0.8cm}
+\includegraphics[height=4.2cm]{figures/logo_bk.png}\par
+\vspace{1.5cm}
+{\fontsize{26}{32}\selectfont\bfseries BÁO CÁO BÀI TẬP LỚN\par}
+\vspace{0.7cm}
+{\LARGE\bfseries Đề tài: \detai\par}
+\vspace{0.8cm}
+{\large Học phần: \textbf{Hệ gợi ý}\par}
+\vspace{0.1cm}
+{\large Mã học phần: IT4613 \hspace{2.5cm} Mã lớp: \malop\par}
+\vspace{0.8cm}
+{\large Giảng viên hướng dẫn: \hspace{0.3em}\textbf{\giangvien}\par}
+\vspace{0.2cm}
+{\large Nhóm sinh viên thực hiện: \textbf{\nhom}\par}
+\vspace{0.5cm}
+{\large
+\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{|c|c|}
+\hline
+\textbf{HỌ VÀ TÊN} & \textbf{MSSV} \\ \hline
+Nguyễn Phúc Huy Hoàng & 20235087 \\ \hline
+Trần Tuấn Minh & 20230051 \\ \hline
+Đặng Hữu Khanh & 20235116 \\ \hline
+\end{tabular}\par}
+\vfill
+{\large\bfseries \thoigian\par}
+\end{titlepage}
+
+\tableofcontents
+\clearpage
+
+\input{noi-dung}
+
+\end{document}

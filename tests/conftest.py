@@ -98,6 +98,7 @@ def tiny_sets(data_dir, tiny_plm):
     return [
         f"data.dir={data_dir.as_posix()}", f"model.plm.name={tiny_plm.replace(chr(92), '/')}",
         "model.plm.max_len=16", "model.news_dim=32",
+        f"model.llm.name={tiny_plm.replace(chr(92), '/')}", "model.llm.max_len=16", "model.llm.hidden=32",
         "model.user.num_heads=4", "model.user.head_dim=8", "model.glove.num_heads=4", "model.glove.head_dim=8",
         "model.max_history=6", "train.epochs=4", "train.batch_size=16", "train.lr=0.003", "train.plm_lr=0.001",
         "train.warmup_ratio=0", "train.eval_every=0", "train.eval_subset=null", "train.amp=false",

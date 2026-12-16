@@ -151,7 +151,8 @@ def test_miner_interests_and_regularizer(cfg, data):
     ds = TrainDataset(data.split("train"), cfg["model"]["max_history"])
     batch = collate([ds[i] for i in range(8)])
     out = model(batch)
-    assert out["reg"].ndim == 0 and -1 <= out["reg"].item() <= 1
+    # lúc khởi tạo các vector sở thích gần như trùng nhau nên cosine ~1, có thể vượt 1 một chút do sai số làm tròn
+    assert out["reg"].ndim == 0 and -1 - 1e-4 <= out["reg"].item() <= 1 + 1e-4
     hist = out["hist_vecs"]
     interests, weights = model.user_encoder.interests(hist, batch["history"] != 0)
     assert interests.shape == (8, cfg["model"]["user"]["interests"], cfg["model"]["news_dim"])
@@ -305,3 +306,15 @@ def test_behavior_chunks_match_whole_file(raw_dirs, data):
         saved = data.split(split)
         for k, v in arr.items():
             assert np.array_equal(v, getattr(saved, k)), (split, k)
+
+
+def test_plm_path_uses_local_copy_when_offline(tmp_path, monkeypatch):
+    from newsrec.plm_cache import plm_path
+
+    (tmp_path / "BAAI--bge-base-en-v1.5").mkdir()
+    monkeypatch.delenv("NEWSREC_PLM_DIR", raising=False)  # notebook Kaggle không Internet có đặt sẵn biến này
+    assert plm_path("BAAI/bge-base-en-v1.5") == "BAAI/bge-base-en-v1.5"  # chưa đặt biến môi trường
+    monkeypatch.setenv("NEWSREC_PLM_DIR", str(tmp_path))
+    assert plm_path("BAAI/bge-base-en-v1.5") == str(tmp_path / "BAAI--bge-base-en-v1.5")
+    assert plm_path("intfloat/e5-base-v2") == "intfloat/e5-base-v2"  # không có bản tải sẵn thì giữ tên
+    assert plm_path(str(tmp_path / "BAAI--bge-base-en-v1.5")) == str(tmp_path / "BAAI--bge-base-en-v1.5")

@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from newsrec.config import load_config, save_config
-from newsrec.data import MindData, ResumableSampler, TrainDataset, collate
+from newsrec.data import MindData, ResumableSampler, TrainDataset, collate, concat_behaviors
 from newsrec.evaluate import (SELECT_FRAC, dev_report, metrics_report, news_vectors, predict_test, print_report, save_run,
                               score_impressions, split_dev)
 from newsrec.losses import contrastive_loss, ranking_loss
@@ -62,12 +62,17 @@ def train(cfg, out_dir, device="cpu", resume=False):
     t_cfg = cfg["train"]
     seed_everything(t_cfg["seed"])
     data = MindData(cfg["data"]["dir"])
-    dataset = TrainDataset(data.split("train"), cfg["model"]["max_history"], t_cfg["loss"], t_cfg["npratio"],
-                           t_cfg["max_candidates"], t_cfg.get("max_train_samples"), t_cfg["seed"])
     dev = data.split("dev")
-    # Chọn checkpoint chỉ trên phần "chọn" của dev (nửa đầu theo thời gian); phần báo cáo không được nhìn thấy
+    # include_dev: bản cuối train trên train + dev (mọi dữ liệu có nhãn trước tuần test). Khi đó dev không còn dùng
+    # để chọn checkpoint (mô hình đã thấy nó): giữ checkpoint cuối, độ đo trên dev chỉ để tham khảo (in-sample).
+    include_dev = bool(t_cfg.get("include_dev"))
     select_frac = cfg["eval"].get("select_frac", SELECT_FRAC)
     dev_select, _ = split_dev(dev, select_frac)
+    beh = concat_behaviors(data.split("train"), dev) if include_dev else data.split("train")
+    in_sample = include_dev  # không chọn checkpoint trên dữ liệu đã train
+    dataset = TrainDataset(beh, cfg["model"]["max_history"], t_cfg["loss"], t_cfg["npratio"],
+                           t_cfg["max_candidates"], t_cfg.get("max_train_samples"), t_cfg["seed"])
+    # Chọn checkpoint chỉ trên phần "chọn" của dev (nửa đầu theo thời gian); phần báo cáo không được nhìn thấy
     rng = np.random.default_rng(0)  # tập con cố định để chọn checkpoint trong lúc huấn luyện
     n_sub = t_cfg.get("eval_subset") or len(dev_select)
     dev_subset = np.sort(rng.choice(dev_select, min(n_sub, len(dev_select)), replace=False))
@@ -115,6 +120,9 @@ def train(cfg, out_dir, device="cpu", resume=False):
         write_progress()
 
     def validate():
+        if in_sample:  # dev nằm trong dữ liệu train: không chọn checkpoint trên nó, giữ bản mới nhất
+            atomic_save({"model": model.state_dict()}, out / "best.pt")
+            return
         scores, _ = evaluate_split(model, data, cfg, "dev", dev_subset, device)
         report = metrics_report(dev, scores, dev_subset)
         state["history"].append({"step": state["global_step"], **report["overall"]})
@@ -193,7 +201,7 @@ def train(cfg, out_dir, device="cpu", resume=False):
                 history_cache.refresh_cache()
             if state["session_steps"] % 200 == 0:
                 write_progress()
-            if eval_every and state["global_step"] % eval_every == 0:
+            if eval_every and state["global_step"] % eval_every == 0 and not in_sample:
                 validate()
             due = save_minutes and time.time() - last_saved > save_minutes * 60
             if due or (save_every and state["global_step"] % save_every == 0):
@@ -217,7 +225,9 @@ def train(cfg, out_dir, device="cpu", resume=False):
         return None
     eval_started = time.time()
     model.load_state_dict(torch.load(out / "best.pt", map_location=device)["model"])
-    scores, vecs = evaluate_split(model, data, cfg, "dev", np.arange(len(dev)), device)
+    vecs = news_vectors(model, data.info["num_news"], cfg["eval"].get("news_batch_size", 1024), device)
+    scores, eta = score_impressions(model, dev, vecs, np.arange(len(dev)), cfg["model"]["max_history"],
+                                    cfg["eval"]["batch_size"], return_eta=True)
     report = dev_report(dev, scores, select_frac)
     print_report("dev (phần báo cáo)", report)
     extra = {"seed": t_cfg["seed"], "train_history": state["history"], "oom_skipped": state.get("oom_skipped", 0),
@@ -225,10 +235,15 @@ def train(cfg, out_dir, device="cpu", resume=False):
              # thời gian để ước lượng chi phí: giây cho mỗi bước train (cộng dồn qua các phiên)
              "timing": {"steps": state["global_step"], "train_seconds": round(state.get("train_seconds", 0.0), 1),
                         "sec_per_step": round(state.get("train_seconds", 0.0) / max(state["global_step"], 1), 4)}}
+    if include_dev:  # độ đo dev của run này là in-sample: không đưa vào bảng kết quả hay bước chọn mô hình
+        extra["dev_in_sample"] = True
+
     if model.recent_sim is not None:  # dấu của hệ số cho biết tin giống tin vừa đọc được cộng hay trừ điểm
         extra["recent_sim_weight"] = round(model.recent_sim.weight.item(), 4)
     save_run(out, cfg["name"], cfg.get("method", cfg["name"]), report, scores, extra)
     np.save(out / "news_vecs.npy", vecs.cpu().numpy().astype(np.float16))  # demo web dùng trực tiếp
+    if eta is not None:
+        np.save(out / "dev_eta.npy", eta)  # cổng η theo từng impression: phân tích ai dựa vào độ phổ biến
     if data.has_split("test") and cfg["eval"].get("predict_test", False):
         predict_test(model, data, vecs, cfg, out)
     timing = json.loads((out / "metrics.json").read_text(encoding="utf-8"))

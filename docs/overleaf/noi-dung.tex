@@ -1,0 +1,942 @@
+\chapter*{Phân công công việc}
+\addcontentsline{toc}{chapter}{Phân công công việc}
+
+Bảng dưới là phân công công việc của nhóm.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{
+    >{\hsize=0.65\hsize\raggedright\arraybackslash}X
+    >{\hsize=0.55\hsize\raggedright\arraybackslash}X
+    >{\hsize=0.65\hsize\raggedright\arraybackslash}X
+    >{\hsize=2.15\hsize\raggedright\arraybackslash}X
+}
+\toprule
+\textbf{Thành viên} &
+\textbf{MSSV} &
+\textbf{Phụ trách} &
+\textbf{Công việc cụ thể} \\
+\midrule
+
+Nguyễn Phúc Huy Hoàng
+& 20235087
+& Mô hình
+& Thiết kế kiến trúc mô hình; cài đặt News Encoder, User Encoder
+(MINER, embedding vị trí), bộ dự đoán click (độ phổ biến,
+cổng \ensuremath{\eta}, hệ số \ensuremath{\lambda}, lọc cộng tác);
+hàm mất mát và học tương phản; huấn luyện mô hình \\
+\midrule
+
+Trần Tuấn Minh
+& 20230051
+& Dữ liệu và đánh giá
+& Tải và tiền xử lý MIND; dựng bộ đếm click theo giờ và đồ thị
+đồng-click không dùng thông tin tương lai; chia dev theo thời gian;
+cài đặt các độ đo AUC, MRR, nDCG; chạy ablation 12 biến thể trên
+MIND-small và kiểm định bootstrap \\
+\midrule
+
+Đặng Hữu Khanh
+& 20235116
+& Hệ thống và demo
+& Xây dựng hệ thống: Lấy tin mới qua RSS và thẻ chuyên mục của trang; mã hoá bài mới
+bằng News Encoder; mô phỏng lượt đọc; tầng chọn ứng viên; quy tắc
+lọc tin trùng; lọc cộng tác theo người dùng; API và giao diện web;
+đo độ trễ; demo \\
+
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Cả nhóm cùng viết mục 1 và mục 7, làm slide thuyết trình, và đọc chéo phần của nhau trước khi nộp.
+
+\chapter{Giới thiệu}
+
+\section{Bài toán và các khó khăn}
+
+Các trang tin trực tuyến đăng tải rất nhiều bài báo mỗi ngày, khiến người đọc khó tự tìm được những tin phù hợp với mình. Hệ thống gợi ý tin tức giải quyết vấn đề này bằng cách lựa chọn và xếp hạng các bài báo theo sở thích của từng người dùng. Một trang tin đăng bài liên tục, còn người đọc chỉ xem được vài bài mỗi lần ghé. Lấy ví dụ một người hay đọc bóng đá, tuần này bắt đầu theo dõi tin tài chính, và sáng nay bấm vào một tin thời tiết. Danh sách tốt phải giữ được sở thích lâu dài, ưu tiên mối quan tâm hiện tại, và không để một lần bấm nhất thời lấn át phần còn lại.
+
+Khác với gợi ý sản phẩm hay phim, hệ gợi ý tin tức phải xử lý luồng nội dung luôn cập nhật và hành vi người dùng biến động nhanh. Cụ thể, bài toán có các khó khăn chính sau:
+
+\begin{itemize}
+\item \textbf{Tin tức có vòng đời ngắn và liên tục xuất hiện mới:} mỗi ngày có rất nhiều bài báo được đăng tải, và một bài báo thường chỉ được quan tâm trong một thời gian ngắn. Khi vừa xuất hiện, bài báo chưa có tương tác nào, nên các phương pháp dựa trên lịch sử tương tác như lọc cộng tác khó áp dụng.
+\item \textbf{Dữ liệu huấn luyện hạn chế:} mỗi người dùng thường chỉ đọc một số ít bài báo, và nhiều người dùng mới hầu như chưa có lịch sử đọc. Ma trận tương tác giữa người dùng và tin tức vì thế rất thưa.
+\item \textbf{Sở thích người dùng đa dạng và thay đổi nhanh:} hành vi người dùng thường bị chi phối đồng thời bởi sở thích ngắn hạn (các tin vừa đọc gần đây) và sở thích dài hạn (mẫu hành vi ổn định theo thời gian). Một người dùng cũng có thể quan tâm nhiều lĩnh vực khác nhau, và không phải tin nào người dùng xem cũng thuộc vào lĩnh vực mà người đó quan tâm.
+\item \textbf{Thiếu thông tin đánh giá tường minh:} người dùng không chấm điểm (rating) bài báo; hệ thống chỉ ghi nhận hành vi nhấp chuột (click) hoặc không nhấp chuột. Đây là phản hồi ngầm và có nhiễu: một tin không được click chưa chắc là tin người dùng không thích.
+\end{itemize}
+
+Trong đề tài này, nhóm xây dựng một hệ thống gợi ý tin tức trên bộ dữ liệu MIND-large của Microsoft News. Mô hình đề xuất được xây dựng theo khung news encoder – user encoder – click predictor, trong đó bài báo được biểu diễn bằng mô hình ngôn ngữ tiền huấn luyện, người dùng được biểu diễn bằng nhiều vector sở thích, và số lượt click của tin trong các giờ trước được đưa vào mạng nơ-ron để huấn luyện cùng toàn mô hình. Trên nửa sau của tập dev, phần không được dùng để lựa chọn mô hình, hệ thống đạt AUC 71,71 (trung bình 3 seed). Kết quả được phân tích theo các thách thức đặc thù của gợi ý tin tức, gồm người dùng mới, tin mới, sự thay đổi của luồng tin trong ngày, độ đa dạng của danh sách gợi ý và chi phí phục vụ. Bên cạnh đó, nhóm xây dựng một ứng dụng web minh hoạ, có khả năng giải thích gợi ý và gợi ý trên các bài báo mới lấy từ RSS.
+
+\section{Mục đích và yêu cầu}
+
+Mục đích là xây dựng hệ gợi ý xếp hạng tin theo khả năng được bấm, kèm lý do để người đọc hiểu vì sao tin xuất hiện.
+
+Yêu cầu chức năng:
+
+\begin{itemize}
+\item gợi ý cá nhân hoá từ lịch sử đọc;
+\item cập nhật danh sách ngay sau khi người dùng đọc một tin;
+\item phục vụ người dùng mới chưa có lịch sử, cho phép chọn chuyên mục và độ mới;
+\item gợi ý được trên bài báo mới chưa có trong dữ liệu huấn luyện.
+\end{itemize}
+
+Yêu cầu phi chức năng:
+
+\begin{itemize}
+\item đánh giá không dùng thông tin có sau thời điểm gợi ý;
+\item demo chạy được trên máy cá nhân chỉ có CPU;
+\item kết quả so sánh được với các mô hình đã công bố trên MIND.
+\end{itemize}
+
+\section{Đầu vào và đầu ra}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.20\hsize\raggedright\arraybackslash}X>{\hsize=0.79\hsize\raggedright\arraybackslash}X>{\hsize=1.01\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Đầu vào} & \textbf{Nguồn} & \textbf{Mục đích} \\
+\midrule
+Tiêu đề, tóm tắt & news.tsv & Biểu diễn nội dung tin \\
+Chuyên mục, chuyên mục con & news.tsv & Tín hiệu chủ đề \\
+Entity Wikidata và vector TransE & news.tsv, entity\_embedding.vec & Kiến thức nền \\
+Lịch sử click của người dùng & behaviors.tsv & Suy ra sở thích, lọc cộng tác \\
+Danh sách tin được hiển thị và thời điểm & behaviors.tsv & Mẫu huấn luyện, độ phổ biến, độ mới \\
+Chuyên mục và độ mới người dùng chọn & Giao diện demo & Gợi ý theo ràng buộc \\
+Bài mới từ RSS & 27 nguồn cấp của 13 toà soạn tiếng Anh & Demo trên tin ngoài MIND \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=0.66\hsize\raggedright\arraybackslash}X>{\hsize=1.47\hsize\raggedright\arraybackslash}X>{\hsize=0.87\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Đầu ra} & \textbf{Dạng} & \textbf{Mục đích} \\
+\midrule
+Danh sách gợi ý & 10 tin chưa đọc đã xếp hạng, kèm điểm của mô hình & Trả lời nên đọc gì \\
+Lý do theo nội dung & “Vì bạn đã đọc…”, tin trong lịch sử có trọng số attention cao nhất & Giúp người đọc hiểu gợi ý \\
+Mục Khám phá & 5 tin được đọc nhiều nhất trong 24 giờ & Gợi ý không cá nhân hoá, cho người mới \\
+Mục lọc cộng tác & 5 tin, kèm số người đọc giống bạn đã đọc tin đó & Cho thấy tín hiệu từ người khác \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\chapter{Dữ liệu}
+
+MIND (MIcrosoft News Dataset) là bộ dữ liệu quy mô lớn cho bài toán gợi ý tin tức, được Microsoft công bố năm 2020. Bộ dữ liệu gồm hơn 160.000 bài báo tiếng Anh và khoảng 15 triệu lượt hiển thị (impression) của 1 triệu người dùng, thu thập từ log đọc tin thật của Microsoft News. Mỗi lượt hiển thị ghi lại cả tin được click lẫn tin bị bỏ qua. MIND có bản đầy đủ (MIND-large) và bản MIND-small gồm 50.000 người dùng cho thí nghiệm nhanh. Đây hiện là tập dữ liệu chuẩn cho nghiên cứu gợi ý tin tức. Đề tài dùng MIND-large cho hệ thống chính và MIND-small cho ablation.
+
+\section{Nguồn dữ liệu}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=0.68\hsize\raggedright\arraybackslash}X>{\hsize=1.62\hsize\raggedright\arraybackslash}X>{\hsize=0.70\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{File} & \textbf{Nội dung} & \textbf{Dùng để} \\
+\midrule
+news.tsv & Mã tin, chuyên mục, chuyên mục con, tiêu đề, tóm tắt, URL, entity & Biểu diễn tin \\
+behaviors.tsv & Người dùng, thời điểm, lịch sử click, danh sách tin hiển thị kèm nhãn & Huấn luyện, đánh giá, độ phổ biến, đồng-click \\
+entity\_embedding.vec & Vector TransE 100 chiều của entity & View entity \\
+relation\_embedding.vec & Vector quan hệ giữa entity & Không dùng \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Định dạng dữ liệu}
+
+Mỗi dòng của behaviors.tsv là một lượt hiển thị. Ví dụ trong bài giảng L9:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=0.66\hsize\raggedright\arraybackslash}X>{\hsize=0.78\hsize\raggedright\arraybackslash}X>{\hsize=1.56\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Trường} & \textbf{Giá trị} & \textbf{Ý nghĩa} \\
+\midrule
+Impression ID & 1 & Mã lượt hiển thị \\
+User ID & U134050 & Người dùng ẩn danh \\
+Time & 11/15/2019 8:55:22 AM & Thời điểm hiển thị \\
+History & N12246 N128820 N119226 … & Tin đã click trước đó, theo thứ tự thời gian \\
+Impressions & N91737-0 … N69938-1 … & Tin được hiển thị, 1 là click, 0 là không; thứ tự đã xáo trộn \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Trường History chỉ liệt kê mã các tin đã click theo thứ tự thời gian, không ghi thời điểm click. Lịch sử này cũng không được cập nhật trong tuần ghi log: trong tập train, mọi lượt hiển thị của cùng một người dùng có lịch sử giống hệt nhau (1.521.526 trên 1.521.526 cặp lượt liên tiếp). Nói cách khác, History là ảnh chụp các click từ những tuần trước khoảng thời gian ghi log.
+
+\subsection{Tiền xử lý}
+
+Để sử dụng MIND, dữ liệu thô được tiền xử lý qua các bước sau:
+
+\begin{enumerate}
+\item \textbf{Mã hoá văn bản:} tiêu đề và tóm tắt được tách token bằng tokenizer của mô hình ngôn ngữ tiền huấn luyện và cắt ở 48 token.
+\item \textbf{Xử lý thực thể:} mỗi thực thể Wikidata trong tin được ánh xạ tới vector TransE trong file entity\_embedding.vec.
+\item \textbf{Mã hoá thuộc tính:} chuyên mục, chuyên mục con, mã tin và mã người dùng được đổi thành số nguyên liên tục. Chỉ số tin 0 là phần đệm, chỉ số người dùng 0 là người dùng không có trong tập train.
+\item \textbf{Chuẩn hoá thời gian:} thời điểm hiển thị được đổi thành số giờ tính từ 0 giờ ngày 9/11/2019.
+\item \textbf{Đặc trưng theo thời gian:} từ các lượt hiển thị, đếm số click và số lần hiển thị của mỗi tin theo từng giờ, và dựng đồ thị đồng-click theo từng ngày.
+\end{enumerate}
+
+\section{Quy mô}
+
+Toàn bộ MIND-large có khoảng 161 nghìn tin, gồm cả tập test không công bố nhãn. Bảng dưới là phần train và dev sau tiền xử lý, gồm 104.151 tin.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.53\hsize\raggedright\arraybackslash}X>{\hsize=0.78\hsize\raggedright\arraybackslash}X>{\hsize=0.69\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Thống kê} & \textbf{Train} & \textbf{Dev} \\
+\midrule
+Khoảng thời gian & 9 đến 14/11/2019 & 15/11/2019 \\
+Lượt hiển thị & 2.232.748 & 376.471 \\
+Người dùng & 711.222 & 255.990 \\
+Tin ứng viên (tổng) & 83.507.374 & 14.085.557 \\
+Click & 3.383.656 & 574.845 \\
+Ứng viên mỗi lượt, trung bình / trung vị & 37,4 / 25 & 37,4 / 23 \\
+Độ dài lịch sử, trung bình / trung vị & 33,0 / 19 & 32,6 / 19 \\
+Tỉ lệ click & 4,05\% & 4,08\% \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Kho tin lệch mạnh về hai chuyên mục thể thao (32.823 tin) và thời sự (31.332 tin) trên tổng 18 chuyên mục và 285 chuyên mục con. Tiêu đề trung bình 10,7 từ, 5,4\% tin không có tóm tắt, 87,9\% tin có ít nhất một entity.
+
+Ablation (mục 4.6) dùng MIND-small, gồm 156.965 lượt hiển thị train, 73.152 lượt hiển thị dev và 65.238 tin.
+
+\section{Một số đặc điểm của dữ liệu}
+
+Phân tích tập train và dev cho thấy ba đặc điểm của dữ liệu (Hình 2.1). Mỗi đặc điểm dẫn tới một lựa chọn thiết kế của mô hình ở mục 3.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\linewidth]{figures/hinh_2_1_du_lieu}
+\caption{Ba đặc điểm của MIND. (a) Tỉ lệ số click của dev theo tuổi của tin được click, tính theo ngày kể từ lần đầu tin được hiển thị. (b) Tỉ lệ số click của train theo nhóm tin, các tin xếp theo số click giảm dần (27.046 tin được hiển thị trong train). (c) Phân bố độ dài lịch sử đọc của các lượt hiển thị trong dev; cột màu cam là lịch sử từ 0 đến 4 tin.}
+\label{fig:2.1}
+\end{figure}
+
+\textbf{Đặc điểm 1: tin tức có vòng đời ngắn (Hình 2.1a).} Tuổi của một tin được tính từ lần đầu tin được hiển thị. 73,4\% số click của dev rơi vào tin đang ở ngày đầu tiên, 14,0\% vào tin ở ngày thứ hai, 5,9\% vào tin ở ngày thứ ba, và từ ngày thứ tư trở đi mỗi ngày chỉ còn 1 đến 2\%. Cộng lại, 93,3\% số click rơi vào tin chưa quá 3 ngày tuổi. Một tin chỉ được quan tâm trong một đến hai ngày đầu, sau đó gần như không còn ai đọc.
+
+Hệ quả: độ phổ biến của tin phải được đo trong các cửa sổ ngắn ngay trước thời điểm gợi ý (1, 6, 24 và 72 giờ), thay vì bằng tổng số click từ trước tới nay. Ví dụ, tin A đăng hôm qua có 5.000 click nhưng hôm nay không còn ai đọc, còn tin B vừa đăng 2 giờ đã có 300 click. Theo tổng tích luỹ, A đứng trên B. Theo số click của vài giờ gần nhất, B đứng trên A, và B mới là tin người đọc đang quan tâm.
+
+\textbf{Đặc điểm 2: click dồn vào một số ít tin (Hình 2.1b).} Trong 27.046 tin được hiển thị ở tập train, 1\% số tin được click nhiều nhất nhận 57,1\% tổng số click, 4\% kế tiếp nhận thêm 31,0\%, tức 5\% số tin nhận khoảng 88\% số click. 80\% số tin còn lại chỉ nhận 1,4\%. Ngược lại, 9.742 tin (36\%) được hiển thị nhưng không có click nào.
+
+Đặc điểm này có hai hệ quả:
+
+\begin{itemize}
+\item Biết tin nào đang được nhiều người click là một tín hiệu mạnh, kể cả khi chưa biết gì về người đọc. Vì vậy mô hình có riêng một thành phần độ phổ biến (mục 3.5). Ablation ở mục 4.6 xác nhận điều này: bỏ thành phần độ phổ biến làm AUC giảm khoảng 4 điểm, nhiều hơn mọi thành phần khác.
+\item Phần lớn các tin có quá ít tương tác để học. 29,2\% số click của dev rơi vào tin chưa từng được click trong train, riêng 8,8\% rơi vào tin chưa từng được hiển thị trong train. Một mô hình học vector riêng cho từng mã tin (news ID) không có gì để dùng với các tin này. Vì vậy tin được biểu diễn từ nội dung: tiêu đề, tóm tắt, chuyên mục và thực thể đi qua News Encoder (mục 3.3), nên tin vừa đăng đã có vector mà không cần click nào.
+\end{itemize}
+
+\textbf{Đặc điểm 3: nhiều lượt gợi ý có rất ít lịch sử đọc (Hình 2.1c).} 3,0\% lượt hiển thị của dev thuộc người dùng chưa đọc tin nào, và 11,0\% thuộc người dùng mới đọc 1 đến 4 tin. Ngoài ra, 12,9\% lượt thuộc người dùng không có trong tập train.
+
+Hệ quả: người dùng không được biểu diễn bằng một vector riêng cho từng mã người dùng (user ID). Vector theo mã người dùng chỉ học được cho người đã có trong train, và phải huấn luyện lại mới thêm được người mới. Thay vào đó, User Encoder tính sở thích từ chính các tin người đó đã đọc (mục 3.4). Cách này dùng được cho mọi người có ít nhất một tin trong lịch sử, và thay đổi ngay khi người đó đọc thêm tin. Với người có lịch sử rỗng hoặc rất ngắn, mô hình gần như không biết gì về sở thích, nên cần dựa vào độ phổ biến nhiều hơn. Đây là vai trò của cổng \ensuremath{\eta} (mục 3.5 và 5.4.2).
+
+\chapter{Mô hình đề xuất}
+
+\section{Phát biểu bài toán}
+
+Với mỗi lượt hiển thị tại thời điểm $t$, cho một người dùng có lịch sử đọc $H = [n_1, \dots, n_N]$ xếp theo thời gian và tập tin ứng viên $C$, mô hình xếp hạng $C$ theo khả năng được click. Nhãn chỉ là click hoặc không click (phản hồi ngầm), nên bài toán được đặt dưới dạng xếp hạng.
+
+\section{Kiến trúc tổng thể}
+
+Mô hình gồm ba khối (Hình 3.1). News Encoder biến mỗi tin thành vector $n \in \mathbb{R}^d$ ($d = 256$) chỉ từ nội dung. User Encoder biến lịch sử đọc thành $K = 32$ vector sở thích. Click Predictor kết hợp độ phù hợp nội dung với độ phổ biến của tin theo thời gian.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\linewidth]{figures/hinh_3_1_kien_truc}
+\caption{Kiến trúc mô hình đề xuất. Số trong ngoặc là công thức tương ứng ở các mục 3.3 đến 3.5; đường nét đứt là vector được chuyển giữa các khối.}
+\label{fig:3.1}
+\end{figure}
+
+Vì vector tin chỉ phụ thuộc nội dung, nó được tính sẵn một lần cho mỗi tin; vector người dùng và điểm được tính khi có yêu cầu gợi ý (Hình 3.2).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\linewidth]{figures/hinh_3_2_quy_trinh}
+\caption{Quy trình offline (huấn luyện định kỳ trên GPU) và online (phục vụ mỗi yêu cầu gợi ý trên CPU).}
+\label{fig:3.2}
+\end{figure}
+
+\section{Bộ mã hoá tin tức (News Encoder)}
+
+Như NAML, mỗi tin có bốn góc nhìn. Văn bản (tiêu đề nối với tóm tắt, cắt ở 48 token) đi qua mô hình ngôn ngữ tiền huấn luyện bge-base rồi qua word-level attention (3.1). Chuyên mục và chuyên mục con đi qua lớp embedding; thực thể là trung bình vector TransE của tối đa 8 thực thể. Bốn góc nhìn được gộp bằng view-level attention (3.2):
+
+\begin{equation*}
+\alpha_i = \frac{\exp\big(q^{\top}\tanh(W h_i + b)\big)}{\sum_{j=1}^{T}\exp\big(q^{\top}\tanh(W h_j + b)\big)}, \qquad r_{text} = W_o \sum_{i=1}^{T} \alpha_i h_i \tag{3.1}
+\end{equation*}
+
+\begin{equation*}
+\beta_v = \frac{\exp(p^{\top} r_v)}{\sum_{v'} \exp(p^{\top} r_{v'})}, \qquad n = \sum_{v} \beta_v r_v \tag{3.2}
+\end{equation*}
+
+Khác NAML, văn bản được mã hoá bằng PLM thay cho word embedding và CNN. Chỉ 2 tầng trên của PLM được tinh chỉnh; đầu ra của 10 tầng dưới được tính sẵn một lần cho mọi tin.
+
+\section{Bộ mã hoá người dùng (User Encoder)}
+
+Lịch sử gồm tối đa 50 tin gần nhất, đệm bên trái nên vị trí cuối luôn là tin đọc gần nhất. User Encoder gồm ba bước:
+
+\begin{itemize}
+\item \textbf{Embedding vị trí (3.3):} mỗi tin được cộng một vector học được theo vị trí, để biểu diễn sở thích ngắn hạn như LSTUR mà không cần GRU. Embedding này chỉ biết thứ tự đọc, không biết thời điểm đọc.
+\item \textbf{Đa sở thích (3.4):} theo MINER, $K = 32$ vector truy vấn $c_k$, mỗi vector làm một news-level attention riêng trên lịch sử để ra vector sở thích $u_k$.
+\item \textbf{Chọn sở thích theo tin ứng viên (3.5):} các $u_k$ được trộn theo mức phù hợp với tin ứng viên $c$, cho biểu diễn người dùng $u_c$ dành riêng cho tin đó.
+\end{itemize}
+
+\begin{equation*}
+h_j = n_j + p_j \tag{3.3}
+\end{equation*}
+
+\begin{equation*}
+\alpha_{kj} = \frac{\exp\big(c_k^{\top}\tanh(W_p h_j)\big)}{\sum_{l=1}^{N}\exp\big(c_k^{\top}\tanh(W_p h_l)\big)}, \qquad u_k = \sum_{j=1}^{N} \alpha_{kj} h_j \tag{3.4}
+\end{equation*}
+
+\begin{equation*}
+\beta_{ck} = \frac{\exp\big((W_t n_c)^{\top} u_k / \sqrt{d}\big)}{\sum_{l=1}^{K}\exp\big((W_t n_c)^{\top} u_l / \sqrt{d}\big)}, \qquad u_c = \sum_{k=1}^{K} \beta_{ck} u_k \tag{3.5}
+\end{equation*}
+
+Mô hình không dùng embedding ID người dùng như NPA và LSTUR, nên dùng được cho người dùng mới (mục 2.3); người chưa có lịch sử được biểu diễn bằng một vector học được chung.
+
+\section{Bộ dự đoán click (Click Predictor)}
+
+Điểm nội dung là tích vô hướng $u_c^{\top} n_c$ như trong lecture note. Mô hình thêm ba thành phần:
+
+\begin{itemize}
+\item \textbf{Lọc cộng tác item-based (3.6):} hai tin là hàng xóm nếu được cùng một người đọc, cách nhau không quá 3 tin trong lịch sử; $m_{ab}$ là số lần hai tin được đọc gần nhau và $N_{20}(c)$ là 20 hàng xóm của $c$. Đồ thị được dựng lại theo từng ngày, mỗi lượt hiển thị chỉ dùng đồ thị của các ngày trước nó, để click của chính lượt đó không lọt vào đặc trưng.
+\item \textbf{Độ giống với 5 tin đọc gần nhất (3.7):} trọng số attention luôn không âm nên điểm nội dung không trừ điểm được tin nào. Hệ số $\lambda$ có dấu, khởi tạo bằng 0, để dữ liệu quyết định tin giống tin vừa đọc được cộng hay bị trừ điểm.
+\item \textbf{Độ phổ biến theo thời gian (3.8):} số click $c_w$ và số lần hiển thị $s_w$ của tin trong các cửa sổ $w \in \{1, 6, 24, 72\}$ giờ trước thời điểm hiển thị, cùng tuổi tin và cờ chưa từng hiển thị, đi qua một MLP có một tầng ẩn 64 chiều. Bộ đếm chỉ dùng các giờ đã qua, nên khi chạy thật được cập nhật liên tục mà không cần huấn luyện lại.
+\end{itemize}
+
+\begin{equation*}
+w(a,b) = \frac{m_{ab}}{\sqrt{m_a m_b}}, \qquad s_{cf}(c) = \sum_{b \in N_{20}(c) \cap H} w(c,b) \tag{3.6}
+\end{equation*}
+
+\begin{equation*}
+f_{recent}(c) = \lambda \max_{j \in R} \cos(n_c, n_j) \tag{3.7}
+\end{equation*}
+
+\begin{equation*}
+x_{pop} = \Big[\log(1+c_w),\ \log(1+s_w),\ 10\,\frac{c_w+0.1}{s_w+10}\Big]_{w},\ \frac{\log(1+age)}{5},\ \mathbf{1}[\text{chưa hiển thị}], \qquad f_{pop} = \mathrm{MLP}(x_{pop}) \tag{3.8}
+\end{equation*}
+
+Điểm cá nhân hoá và điểm phổ biến được trộn bằng cổng $\eta$ (3.9), tính từ trung bình các vector sở thích $\bar{u}$ và độ dài lịch sử $|H|$. Cổng này học cùng toàn mạng, nên mô hình tự học khi nào cần dựa vào độ phổ biến.
+
+\begin{equation*}
+\eta = \sigma\big(w^{\top}[\bar{u};\ \log(1+|H|)] + b\big), \qquad \hat{y}(c) = (1-\eta)\big(u_c^{\top} n_c + f_{cf}(c) + f_{recent}(c)\big) + \eta\, f_{pop}(c) \tag{3.9}
+\end{equation*}
+
+\section{Hàm mất mát}
+
+Như NRMS, mỗi tin được click đi kèm $K = 4$ tin không được click trong cùng lượt, và loss xếp hạng là negative log-likelihood của softmax trên 5 tin này (3.10, 3.11). Mô hình thêm hai thành phần:
+
+\begin{itemize}
+\item \textbf{Học tương phản (3.12):} theo CL4SRec, mỗi lịch sử từ 2 tin được tăng cường thành hai bản (bỏ 30\% số tin, giữ một đoạn 60\%, hoặc xáo một đoạn 30\%). Hai bản của cùng người dùng là cặp dương, của người khác trong batch là cặp âm; $\tau = 0{,}2$.
+\item \textbf{Phân biệt sở thích (3.13):} phạt cosine giữa các cặp vector sở thích để chúng không trùng nhau.
+\end{itemize}
+
+\begin{equation*}
+P(c^{+} \mid u) = \frac{\exp(\hat{y}(c^{+}))}{\exp(\hat{y}(c^{+})) + \sum_{k=1}^{K}\exp(\hat{y}(c^{-}_k))} \tag{3.10}
+\end{equation*}
+
+\begin{equation*}
+L_{rank} = -\sum_{(u,\, c^{+},\, \{c^{-}_k\})} \log P(c^{+} \mid u) \tag{3.11}
+\end{equation*}
+
+\begin{equation*}
+L_{cl} = -\frac{1}{2B}\sum_{i=1}^{B}\Big[\log\frac{e^{u'_i \cdot u''_i/\tau}}{\sum_j e^{u'_i \cdot u''_j/\tau}} + \log\frac{e^{u'_i \cdot u''_i/\tau}}{\sum_j e^{u'_j \cdot u''_i/\tau}}\Big] \tag{3.12}
+\end{equation*}
+
+\begin{equation*}
+L_{dis} = \frac{1}{K(K-1)}\sum_{k \ne l}\cos(u_k, u_l), \qquad L = L_{rank} + 0.1\,L_{cl} + 0.1\,L_{dis} \tag{3.13}
+\end{equation*}
+
+Mô hình được huấn luyện 2 epoch, learning rate $10^{-4}$ (PLM $2 \cdot 10^{-5}$), batch 64; checkpoint được chọn trên phần chọn của dev (mục 4.1).
+
+\chapter{Đánh giá offline}
+
+\section{Giao thức}
+
+Mô hình được đánh giá offline trên dữ liệu lịch sử theo giao thức chuẩn của MIND. Với mỗi lượt hiển thị, mô hình chấm điểm toàn bộ tin ứng viên của lượt đó và xếp hạng chúng theo điểm; tin được click là tin liên quan (relevant). Khi đánh giá không lấy mẫu tin âm. Các độ đo được tính trên từng lượt hiển thị rồi lấy trung bình, giống script đánh giá chính thức của MIND.
+
+Tập dev (ngày 15/11/2019) được chia theo thời gian thành hai nửa:
+
+\begin{itemize}
+\item \textbf{Phần chọn} (nửa đầu): dùng để chọn checkpoint và các lựa chọn khác trong quá trình phát triển.
+\item \textbf{Phần báo cáo} (nửa sau, 188.235 lượt): chỉ dùng để tính các số liệu trong báo cáo. Cách chia này mô phỏng việc dùng mô hình đã chọn để dự đoán tương lai.
+\end{itemize}
+
+Độ biến thiên của kết quả được kiểm soát bằng hai cách:
+
+\begin{itemize}
+\item \textbf{Nhiều seed:} mỗi cấu hình được huấn luyện với 3 seed, để đo phần may rủi trong quá trình huấn luyện.
+\item \textbf{Paired bootstrap:} các lượt hiển thị của phần báo cáo được lấy mẫu lại có hoàn lại 1.000 lần, cho khoảng tin cậy 95\% của chênh lệch giữa hai mô hình. Hai mô hình luôn được so trên cùng các lượt được lấy mẫu.
+\end{itemize}
+
+\section{Độ đo}
+
+Báo cáo dùng bốn độ đo xếp hạng chính thức của MIND (mục 8.7 của lecture note).
+
+\textbf{AUC (Area Under the ROC Curve)} đo khả năng phân biệt giữa tin được click (positive) và tin không được click (negative) trong cùng một lượt hiển thị:
+
+\begin{equation*}
+\mathrm{AUC} = \frac{\sum_{i \in P}\sum_{j \in N} \mathbf{1}(\hat{y}_i > \hat{y}_j)}{|P| \cdot |N|} \tag{4.1}
+\end{equation*}
+
+trong đó P, N là tập tin được click và không được click của lượt hiển thị, \ensuremath{\hat{y}} là điểm mô hình dự đoán, và \ensuremath{\mathbf{1}}(\ensuremath{\cdot}) là hàm chỉ báo. AUC = 0,5 tương ứng với xếp hạng ngẫu nhiên; AUC = 1 khi mọi tin được click đều xếp trên mọi tin không được click.
+
+\textbf{MRR (Mean Reciprocal Rank)} đánh giá vị trí xếp hạng của các tin được click. Vì một lượt hiển thị trong MIND có thể có nhiều tin được click, MRR được lấy trung bình trên mọi tin được click:
+
+\begin{equation*}
+\mathrm{MRR} = \frac{1}{|P|}\sum_{i \in P} \frac{1}{rank_i} \tag{4.2}
+\end{equation*}
+
+trong đó rank\_i là vị trí của tin i trong danh sách đã xếp hạng.
+
+\textbf{nDCG@k (Normalized Discounted Cumulative Gain)} đánh giá chất lượng của k vị trí đầu danh sách, nơi người dùng thực sự nhìn thấy, bằng cách giảm trọng số của các tin ở vị trí thấp:
+
+\begin{equation*}
+\mathrm{DCG@k} = \sum_{i=1}^{k} \frac{2^{rel_i}-1}{\log_2(i+1)}, \qquad \mathrm{nDCG@k} = \frac{\mathrm{DCG@k}}{\mathrm{IDCG@k}} \tag{4.3}
+\end{equation*}
+
+trong đó rel\_i bằng 1 nếu tin ở vị trí i được click và bằng 0 nếu không, IDCG@k là DCG@k của thứ tự lý tưởng. Báo cáo dùng k = 5 và k = 10.
+
+Mọi độ đo được ghi theo thang 0 đến 100. Kết quả được tách thêm cho người dùng có trong tập train (overlap) và người dùng mới (unseen).
+
+\section{Kết quả trên dev}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=2.31\hsize\raggedright\arraybackslash}X>{\hsize=0.67\hsize\raggedright\arraybackslash}X>{\hsize=0.67\hsize\raggedright\arraybackslash}X>{\hsize=0.67\hsize\raggedright\arraybackslash}X>{\hsize=0.67\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Hệ thống, phạm vi} & \textbf{AUC} & \textbf{MRR} & \textbf{nDCG@5} & \textbf{nDCG@10} \\
+\midrule
+\textbf{Trung bình 3 seed, phần báo cáo} & \textbf{71,71 \ensuremath{\pm} 0,02} & \textbf{35,66 \ensuremath{\pm} 0,02} & \textbf{39,63 \ensuremath{\pm} 0,02} & \textbf{45,77 \ensuremath{\pm} 0,03} \\
+Trung bình 3 seed, người dùng cũ (overlap) & 72,01 & 35,61 & 39,64 & 45,81 \\
+Trung bình 3 seed, người dùng mới (unseen) & 69,80 & 35,97 & 39,54 & 45,45 \\
+Trung bình 3 seed, cả dev & 72,71 & 36,79 & 41,13 & 47,24 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Người dùng mới có AUC thấp hơn 2,2 điểm, còn MRR và nDCG gần như ngang người dùng cũ.
+
+\section{So với các mốc trên tập test}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=0.85\hsize\raggedright\arraybackslash}X>{\hsize=0.90\hsize\raggedright\arraybackslash}X>{\hsize=0.90\hsize\raggedright\arraybackslash}X>{\hsize=0.97\hsize\raggedright\arraybackslash}X>{\hsize=1.00\hsize\raggedright\arraybackslash}X>{\hsize=1.39\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Mô hình} & \textbf{AUC} & \textbf{MRR} & \textbf{nDCG@5} & \textbf{nDCG@10} & \textbf{Nguồn} \\
+\midrule
+LibFM & 59,93 & 28,23 & 30,05 & 35,74 & Slide L9 \\
+DKN & 64,60 & 31,32 & 33,84 & 39,48 & Slide L9 \\
+NPA & 66,69 & 32,24 & 34,98 & 40,68 & Slide L9 \\
+NAML & 66,86 & 32,49 & 35,24 & 40,91 & Slide L9 \\
+LSTUR & 67,73 & 32,77 & 35,59 & 41,34 & Slide L9 \\
+NRMS & 67,76 & 33,05 & 35,94 & 41,63 & Slide L9 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Theo độ dài lịch sử}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\linewidth]{figures/hinh_4_1_auc_theo_lich_su}
+\caption{AUC trên phần báo cáo của dev theo độ dài lịch sử đọc, trung bình 3 seed (thanh lỗi: độ lệch chuẩn).}
+\label{fig:4.1}
+\end{figure}
+
+Khi người dùng chưa có lịch sử đọc, AUC chỉ đạt 62,20, thấp hơn 11,67 điểm so với nhóm có từ 50 tin (73,87). AUC tăng nhanh trong khoảng 20 tin đầu rồi gần như không đổi; mô hình chỉ dùng 50 tin gần nhất của lịch sử.
+
+\section{Ablation}
+
+Ablation được thực hiện trên MIND-small, có quy mô nhỏ hơn MIND-large khoảng 10 lần, với 2 seed (42 và 43) cho mỗi biến thể. Mỗi biến thể bỏ hoặc thay đúng một thành phần so với hệ thống đầy đủ, và được huấn luyện lại từ đầu với cùng siêu tham số. Ngoài AUC tổng, mỗi biến thể được so với bản đầy đủ trên từng nhóm (người dùng mới, lịch sử ngắn và dài, tin vừa ra, giờ có đợt tin mới) và trên độ đa dạng, mức cá nhân hoá.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{0.38\linewidth}>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Biến thể} & \textbf{Thay đổi so với hệ thống đầy đủ} \\
+\midrule
+Bỏ độ phổ biến & Bỏ nhánh độ phổ biến và cổng \ensuremath{\eta} \\
+Độ phổ biến chỉ từ số lần hiển thị & Bỏ số click khỏi đặc trưng phổ biến (3.8) \\
+Bỏ lọc cộng tác & Bỏ $f_{cf}$ trong (3.9) \\
+Bỏ embedding vị trí & Bỏ $p_{j}$ trong (3.3) \\
+Bỏ độ giống với các tin đọc gần nhất & Bỏ $f_{recent}$ trong (3.9) \\
+Một vector sở thích (NRMS) & Thay K vector sở thích bằng một vector \\
+Bỏ chuyên mục và thực thể & Chỉ giữ góc nhìn văn bản \\
+Chỉ dùng tiêu đề & Bỏ tóm tắt, cắt ở 32 token \\
+PLM đóng băng & Không tinh chỉnh tầng nào của PLM \\
+Bỏ học tương phản & Bỏ $L_{cl}$ trong (3.13) \\
+Chỉ PLM + NRMS & Bỏ đồng thời mọi thành phần mở rộng \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Trên phần báo cáo của MIND-small (36.576 lượt), 87,6\% lượt hiển thị thuộc người dùng không có trong tập train, cao hơn nhiều so với MIND-large. Bảng dưới cho AUC trung bình theo seed và chênh lệch so với hệ thống đầy đủ; cột cuối là chênh lệch kèm khoảng tin cậy 95\% từ paired bootstrap trên seed 42. Giá trị âm nghĩa là bỏ thành phần đó làm mô hình kém đi.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.35\hsize\raggedright\arraybackslash}X>{\hsize=0.61\hsize\raggedright\arraybackslash}X>{\hsize=0.61\hsize\raggedright\arraybackslash}X>{\hsize=1.42\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Biến thể} & \textbf{AUC} & \textbf{Chênh lệch} & \textbf{Chênh lệch seed 42 [CI95]} \\
+\midrule
+\textbf{Hệ thống đầy đủ} & \textbf{69,86} & – & – \\
+Độ phổ biến chỉ từ số lần hiển thị & 65,97 & \ensuremath{-}3,88 & \ensuremath{-}4,34 [\ensuremath{-}4,56; \ensuremath{-}4,11] \\
+Bỏ độ phổ biến & 65,99 & \ensuremath{-}3,87 & \ensuremath{-}4,16 [\ensuremath{-}4,36; \ensuremath{-}3,96] \\
+Chỉ PLM + NRMS & 66,40 & \ensuremath{-}3,45 & \ensuremath{-}4,18 [\ensuremath{-}4,44; \ensuremath{-}3,97] \\
+Bỏ học tương phản & 69,27 & \ensuremath{-}0,58 & \ensuremath{-}0,77 [\ensuremath{-}0,92; \ensuremath{-}0,62] \\
+Một vector sở thích (NRMS) & 69,47 & \ensuremath{-}0,38 & \ensuremath{-}0,68 [\ensuremath{-}0,85; \ensuremath{-}0,51] \\
+Chỉ dùng tiêu đề & 69,72 & \ensuremath{-}0,13 & \ensuremath{-}0,10 [\ensuremath{-}0,24; +0,03] \\
+Bỏ độ giống với các tin đọc gần nhất & 69,85 & 0,00 & 0,00 [\ensuremath{-}0,01; +0,02] \\
+Bỏ lọc cộng tác & 69,95 & +0,10 & \ensuremath{-}0,03 [\ensuremath{-}0,11; +0,04] \\
+Bỏ embedding vị trí & 69,95 & +0,10 & +0,13 [+0,01; +0,26] \\
+PLM đóng băng & 70,00 & +0,14 & +0,02 [\ensuremath{-}0,11; +0,16] \\
+Bỏ chuyên mục và thực thể & 70,11 & +0,26 & +0,01 [\ensuremath{-}0,13; +0,13] \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Hình 4.2 cho thấy mức ảnh hưởng của từng thành phần khác nhau rõ rệt giữa các nhóm người dùng và nhóm tin.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\linewidth]{figures/hinh_4_2_ablation_theo_nhom}
+\caption{Chênh lệch AUC của từng biến thể so với hệ thống đầy đủ trên MIND-small, theo nhóm người dùng, giờ và tuổi của tin được click. Màu đỏ: bỏ thành phần làm mô hình kém đi; màu xanh: tốt lên.}
+\label{fig:4.2}
+\end{figure}
+
+Từ hai bảng trên có thể rút ra các nhận xét sau:
+
+\begin{itemize}
+\item \textbf{Số click là tín hiệu quan trọng nhất.} Bỏ độ phổ biến làm AUC giảm 3,87 điểm, và chỉ dùng số lần hiển thị cũng giảm gần như vậy, nên đóng góp của nhánh này đến từ số click. Với tin không quá 3 giờ tuổi, bỏ độ phổ biến làm AUC giảm từ 68,34 xuống 53,95, gần mức ngẫu nhiên.
+\item \textbf{Học tương phản và đa sở thích có ích, chủ yếu với lịch sử ngắn.} Cả hai có ý nghĩa thống kê. Với lịch sử 1 đến 4 tin, bỏ học tương phản mất 1,48 điểm; với lịch sử từ 50 tin, gần như không đổi.
+\item \textbf{Embedding vị trí không cải thiện kết quả tổng thể} (phân tích ở mục 5.4.3).
+\item \textbf{Các thành phần còn lại không tạo khác biệt có ý nghĩa thống kê:} lọc cộng tác, độ giống với các tin đọc gần nhất, chuyên mục và thực thể, tóm tắt, tinh chỉnh PLM. Đóng băng PLM giảm số tham số học từ 14,8 triệu xuống 0,62 triệu mà AUC không đổi. MIND-small có 87,6\% lượt của người dùng mới, nên kết luận này có thể khác trên MIND-large.
+\item \textbf{Độ phổ biến tăng độ phủ, đổi lại giảm nhẹ độ đa dạng:} bỏ độ phổ biến thì độ phủ kho tin giảm từ 54\% xuống 44\%, còn số chuyên mục trong 5 tin đầu tăng từ 0,60 lên 0,64.
+\end{itemize}
+
+\chapter{Phân tích theo thách thức của gợi ý tin tức}
+
+Mục này phân tích kết quả của hệ thống chính theo các khó khăn đã nêu ở mục 1.1. Nhìn chung, hệ thống xếp hạng tốt các tin mới và giữ được chất lượng trong các đợt tin mới. Điểm yếu là người dùng gần như chưa có lịch sử (AUC 62,20) và các tin đã hơn 1 ngày tuổi (AUC 65,50). Mọi số liệu trong mục này được đo trên phần báo cáo của dev (188.235 lượt) và lấy trung bình 3 seed; riêng mục 5.4 và 5.5 phân tích seed 42.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=0.87\hsize\raggedright\arraybackslash}X>{\hsize=1.53\hsize\raggedright\arraybackslash}X>{\hsize=0.60\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Khó khăn (mục 1.1)} & \textbf{Kết quả chính} & \textbf{Mục} \\
+\midrule
+Tin tức có vòng đời ngắn, tin mới liên tục & 15,5\% số click rơi vào tin chưa xuất hiện trong train; AUC với tin không quá 3 giờ tuổi là 74,62 & 5.1 \\
+Dữ liệu huấn luyện hạn chế, nhiều người dùng mới & AUC 62,20 khi lịch sử rỗng và 73,87 khi có từ 50 tin; cổng \ensuremath{\eta} giảm từ 0,92 xuống 0,54 & 4.5, 5.4.2 \\
+Sở thích và luồng tin thay đổi nhanh & AUC trong giờ có đợt tin mới 72,09, giờ bình thường 71,67 & 5.2, 5.4.3 \\
+Chi phí phục vụ & 1,03 ms mỗi lượt gợi ý trên CPU & 5.5 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Tin mới và vòng đời ngắn}
+
+Phần lớn số click rơi vào các tin còn rất mới, và hệ thống xếp hạng tốt chính những tin này. Trên phần báo cáo, 79,8\% số click rơi vào tin xuất hiện chưa quá 24 giờ, và 15,5\% rơi vào tin chưa từng xuất hiện trong tập train. Với những tin này, một mô hình học theo mã tin hoặc lọc cộng tác thuần tuý không có thông tin để dựa vào (mục 5.4).
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.29\hsize\raggedright\arraybackslash}X>{\hsize=1.02\hsize\raggedright\arraybackslash}X>{\hsize=0.89\hsize\raggedright\arraybackslash}X>{\hsize=0.80\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Tuổi của tin được click} & \textbf{Không quá 3 giờ} & \textbf{4 đến 24 giờ} & \textbf{Hơn 1 ngày} \\
+\midrule
+AUC & 74,62 & 73,64 & 65,50 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+AUC trong bảng chỉ so sánh tin được click thuộc nhóm tuổi tương ứng với các tin không được click trong cùng lượt. Tin vừa xuất hiện được xếp hạng tốt ngang tin trong ngày, và phần lớn là nhờ đặc trưng độ phổ biến của vài giờ gần nhất: trong ablation trên MIND-small, bỏ độ phổ biến làm AUC với tin không quá 3 giờ giảm từ 68,34 xuống 53,95, còn mô hình chỉ dùng nội dung (Chỉ PLM + NRMS) đạt 55,02. Nhóm khó nhất là tin đã hơn 1 ngày tuổi (65,50).
+
+\section{Luồng tin thay đổi trong ngày}
+
+Chất lượng gợi ý không giảm dần theo giờ mà dao động quanh một mức, và không sụt giảm trong các giờ có đợt tin mới. Từ 16 đến 19 giờ, 7 đến 22\% số click của mỗi giờ rơi vào tin mới xuất hiện không quá 3 giờ, so với dưới 1\% ở các giờ khác.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.64\hsize\raggedright\arraybackslash}X>{\hsize=0.69\hsize\raggedright\arraybackslash}X>{\hsize=0.66\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Nhóm giờ} & \textbf{Tỉ lệ lượt} & \textbf{AUC} \\
+\midrule
+Có đợt tin mới (16 đến 19 giờ) & 9,4\% & 72,09 \\
+Bình thường & 90,6\% & 71,67 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\linewidth]{figures/hinh_5_1_theo_gio}
+\caption{AUC theo từng giờ của phần báo cáo (trung bình 3 seed) và tỉ lệ click rơi vào tin xuất hiện không quá 3 giờ. Vùng nền xám là các giờ có đợt tin mới.}
+\label{fig:5.1}
+\end{figure}
+
+AUC theo từng giờ dao động từ 69,53 (15 giờ) đến 73,74 (19 giờ), và không thấp hơn trong các giờ có đợt tin mới. Số click giúp nhiều nhất với các tin vừa xuất hiện: trong ablation trên MIND-small (mục 4.6), chỉ dùng số lần hiển thị thay cho số click làm AUC giảm 7,62 điểm với tin được click không quá 3 giờ tuổi, và 4,08 điểm với tin 4 đến 24 giờ tuổi.
+
+\section{Ngoài độ chính xác}
+
+AUC, MRR và nDCG chỉ đo độ chính xác của từng tin. Bảng dưới bổ sung các độ đo trên cả danh sách 5 tin đầu: độ đa dạng, độ phổ biến, độ mới, độ phủ và mức cá nhân hoá.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.89\hsize\raggedright\arraybackslash}X>{\hsize=0.55\hsize\raggedright\arraybackslash}X>{\hsize=0.55\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Độ đo trên 5 tin đầu mỗi lượt} & \textbf{Hệ thống} & \textbf{Tin thật sự được click} \\
+\midrule
+Số chuyên mục khác nhau / 5 & 0,63 &  \\
+Đa dạng ILD (1 \ensuremath{-} tỉ lệ cặp cùng chuyên mục) & 0,71 &  \\
+Độ phổ biến, log(1 + số lần hiển thị 24 giờ) & 9,38 & 9,51 \\
+Tuổi trung bình (giờ) & 27,7 & 29,8 \\
+Độ phủ kho tin (tin khác nhau / tin ứng viên) & 55\% &  \\
+Cá nhân hoá (1 \ensuremath{-} Jaccard giữa hai người cùng giờ) & 0,92 &  \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Độ phổ biến và tuổi trung bình của tin được gợi ý gần bằng của tin người đọc thực sự click, nên danh sách gợi ý không lệch về tin hot. Hai người đọc trong cùng một giờ chỉ trùng khoảng 8\% danh sách. 5 tin đầu trung bình thuộc khoảng 3 chuyên mục; mô hình chấm từng tin độc lập nên không có thành phần nào tối ưu độ đa dạng của cả danh sách.
+
+\section{Thông tin rút ra từ tham số đã học}
+
+Mô hình dựa chủ yếu vào nội dung và độ phổ biến; lọc cộng tác và độ giống với các tin đọc gần nhất gần như không đổi thứ hạng. Lọc cộng tác hầu như không hoạt động: trên 20.000 lượt, chỉ 0,83\% ứng viên có hàng xóm đồng-click nằm trong lịch sử người đọc. Các số dưới đây đo trên hệ thống chính (seed 42). “Tắt” nghĩa là bỏ thành phần lúc suy luận, không huấn luyện lại.
+
+\subsection{Mô hình dựa vào tín hiệu nào}
+
+Độ phân tán là độ lệch chuẩn của phần điểm đó giữa các ứng viên trong một lượt. Phần nào phân tán càng lớn thì càng quyết định thứ hạng. AUC của mô hình đầy đủ là 71,74.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.51\hsize\raggedright\arraybackslash}X>{\hsize=0.87\hsize\raggedright\arraybackslash}X>{\hsize=0.69\hsize\raggedright\arraybackslash}X>{\hsize=0.92\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Thành phần} & \textbf{Độ phân tán điểm} & \textbf{AUC khi tắt} & \textbf{AUC khi dùng một mình} \\
+\midrule
+Nội dung & 0,766 & chưa đo & 68,73 \\
+Độ phổ biến & 0,369 & 68,77 & 64,11 \\
+Độ giống với các tin đọc gần nhất & 0,028 & 71,72 & 62,91 \\
+Lọc cộng tác & 0,001 & 71,74 & 49,85 \\
+Embedding vị trí & không tách được & 70,88 & không áp dụng \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{Cổng \ensuremath{\eta}: người ít lịch sử dựa vào tin phổ biến}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.7\linewidth]{figures/hinh_5_2_cong_eta}
+\caption{Giá trị trung bình của cổng \ensuremath{\eta} theo độ dài lịch sử đọc, trung bình 3 seed. \ensuremath{\eta} càng lớn, điểm cuối càng dựa vào độ phổ biến.}
+\label{fig:5.2}
+\end{figure}
+
+Mô hình tự học được quy luật này, không ai đặt tay: người càng ít lịch sử thì điểm cuối càng dựa vào độ phổ biến. Tuy vậy, ablation trên MIND-small cho thấy bỏ độ phổ biến làm AUC giảm gần như đều ở mọi nhóm: 4,08 điểm khi lịch sử rỗng, 4,24 điểm với 1 đến 4 tin và 3,42 điểm khi lịch sử từ 50 tin. Như vậy độ phổ biến có ích cho cả người đọc có lịch sử dài, không chỉ cho người mới.
+
+\subsection{Sở thích ngắn hạn: embedding vị trí và hệ số \ensuremath{\lambda}}
+
+Embedding vị trí hoạt động đúng như thiết kế, nhưng không làm mô hình tốt hơn trên MIND. Nguyên nhân nằm ở dữ liệu: tin cuối của lịch sử trong MIND không phải là tin người dùng vừa đọc.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=1.0\linewidth]{figures/hinh_5_3_so_thich_ngan_han}
+\caption{Đo trên 6.000 lượt của phần báo cáo có đủ 50 tin lịch sử, hệ thống chính (seed 42). (a) Trọng số attention trung bình của User Encoder trên từng vị trí. (b) AUC khi xếp hạng tin ứng viên chỉ bằng cosine giữa tin ứng viên và tin ở vị trí đó; 50 là mức ngẫu nhiên.}
+\label{fig:5.3}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Mô hình học được gì.} Embedding của vị trí cuối có độ lớn 3,85, các vị trí khác chỉ khoảng 0,6 đến 1,2 (vector tin có độ lớn trung bình 6,4). Tin đọc gần nhất nhận 6,4\% attention. Khi đặt embedding vị trí bằng 0, con số này về 2,0\%, đúng bằng mức chia đều cho 50 tin (Hình 5.3a). Như vậy về cơ chế, embedding vị trí làm đúng việc của nó: tăng trọng số của tin đọc gần nhất lên khoảng 3 lần. Các vị trí còn lại gần như không được phân biệt.
+\item \textbf{Dữ liệu không ủng hộ điều đó.} Nếu sở thích ngắn hạn quan trọng, tin đọc gần nhất phải giúp dự đoán click tốt nhất. Hình 5.3b cho thấy điều ngược lại: tin ở vị trí cuối cho AUC 55,2, thấp nhất trong mọi vị trí, còn các tin từ vị trí 11 trở đi cho khoảng 56,9 đến 57,1. Lịch sử trong MIND là ảnh chụp các click từ những tuần trước khoảng thời gian ghi log và không được cập nhật trong tuần (mục 2.1.1), nên tin “gần nhất” có thể đã được đọc từ nhiều ngày trước lượt gợi ý.
+\item \textbf{Kết quả.} Ablation huấn luyện lại không có embedding vị trí (mục 4.6) không làm AUC giảm: chênh lệch +0,10 điểm, nằm trong độ lệch giữa các seed. Con số 70,88 ở bảng 5.4.1 thấp hơn vì đó là tắt embedding vị trí trên mô hình đã học cùng nó. Ngoại lệ là người dùng chưa có lịch sử: bỏ embedding vị trí làm nhóm này mất 1,02 điểm; với lịch sử rỗng, vị trí cuối chứa vector mặc định của người dùng mới (mục 3.4).
+\item \textbf{Hệ số \ensuremath{\lambda} = +0,571.} Tin giống 5 tin cuối của lịch sử được cộng điểm, tức dữ liệu không cho thấy người đọc muốn tránh chủ đề vừa đọc. Tác dụng thực tế rất nhỏ: tắt đi chỉ mất 0,015 điểm. Vì 5 tin cuối cũng không phải tin vừa đọc, \ensuremath{\lambda} dương chỉ cho thấy người dùng hay click tin thuộc chủ đề quen đọc.
+\end{itemize}
+
+Tóm lại, hệ thống xử lý việc sở thích thay đổi chủ yếu bằng cách tính lại biểu diễn người dùng từ 50 tin đọc gần nhất ở mỗi lượt gợi ý. Tin vừa đọc được đưa vào ngay, tin cũ bị đẩy ra khỏi cửa sổ, và không cần huấn luyện lại (Hình 6.2 minh hoạ điều này trong demo). Việc ưu tiên riêng các tin vừa đọc (embedding vị trí và \ensuremath{\lambda}) chưa được chứng minh là có ích, vì MIND không có lịch sử được cập nhật theo thời gian; kiểm chứng phần này cần dữ liệu ghi thời điểm của từng lần đọc.
+
+\subsection{Đa sở thích chưa chọn lọc mạnh}
+
+32 vector sở thích khác nhau đáng kể: cosine trung bình giữa hai vector bất kỳ là 0,26. Nhưng khi chấm một tin ứng viên, mô hình gần như không chọn sở thích nào. Ở bước chọn sở thích theo tin ứng viên (mục 3.4), mỗi tin ứng viên c có một bộ trọng số \ensuremath{\beta} trên 32 sở thích, tổng bằng 1. Lý tưởng là \ensuremath{\beta} dồn vào vài sở thích liên quan tới tin: tin bóng đá thì sở thích bóng đá chiếm phần lớn. Đo trên 3.000 lượt của phần báo cáo:
+
+\begin{itemize}
+\item sở thích được chọn nhiều nhất chỉ nhận trung bình 5,3\% trọng số, so với 3,1\% nếu chia đều cho 32;
+\item 3 sở thích lớn nhất cộng lại nhận 15,2\%, so với 9,4\% nếu chia đều;
+\item số sở thích hiệu dụng là 29,2 trên 32. Đại lượng này bằng exp của entropy của \ensuremath{\beta}: bằng 1 khi toàn bộ trọng số dồn vào một sở thích, bằng 32 khi chia đều.
+\end{itemize}
+
+Như vậy biểu diễn người dùng $u_{c}$ gần như là trung bình của 32 sở thích và giống nhau cho mọi tin ứng viên. Nguyên nhân trực tiếp là các điểm trước softmax quá gần nhau: sau khi chia cho \ensuremath{\surd}d = 16, độ lệch chuẩn của chúng giữa 32 sở thích chỉ là 0,49. Nếu không chia, cùng các điểm đó cho 6,6 sở thích hiệu dụng thay vì 29,2.
+
+\section{Chi phí và khả năng chạy thật}
+
+Hệ thống phục vụ được trên CPU, không cần GPU. Số đo trên CPU một luồng, 300 lượt dev ngẫu nhiên:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.38\hsize\raggedright\arraybackslash}X>{\hsize=0.62\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Việc} & \textbf{Chi phí} \\
+\midrule
+Một lượt gợi ý (trung bình 39,5 ứng viên, vector tin tính sẵn) & 1,03 ms (p95: 1,50 ms) \\
+Mã hoá một tin mới đăng (bge-base, 48 token), làm một lần khi tin lên trang & 92,7 ms \\
+Số tham số được huấn luyện & 14,8 triệu \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Tin mới dùng được ngay sau khi mã hoá, và bộ đếm click cập nhật theo giờ mà không cần huấn luyện lại. Chỉ cách kết hợp các tín hiệu cần cập nhật định kỳ bằng huấn luyện lại.
+
+\chapter{Hệ thống phần mềm và demo}
+
+\section{Kiến trúc}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=0.64\hsize\raggedright\arraybackslash}X>{\hsize=1.02\hsize\raggedright\arraybackslash}X>{\hsize=1.34\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Thành phần} & \textbf{Mã nguồn} & \textbf{Vai trò} \\
+\midrule
+Đọc và tiền xử lý & mind.py, preprocess.py & Chuyển MIND thành mảng numpy phẳng \\
+Nạp dữ liệu & data.py & Tạo mẫu huấn luyện \\
+Mô hình & model.py, plm\_cache.py, llm\_embed.py, losses.py & News encoder, user encoder, điểm, loss \\
+Huấn luyện & train.py, experiments.py & Huấn luyện dừng và chạy tiếp được, danh sách thực nghiệm \\
+Đánh giá & evaluate.py, metrics.py, analysis.py, aspects.py, latency.py & Độ đo, đánh giá theo nhóm và ngoài độ chính xác, bootstrap, độ trễ phục vụ \\
+Tin mới & crawl.py, encode.py & Lấy RSS, mã hoá bài mới \\
+Demo & app/main.py, app/static & API FastAPI và giao diện web \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Kho tin mới và người đọc mô phỏng}
+
+Demo gợi ý bài báo mới lấy từ RSS của 13 nguồn tiếng Anh, qua hai bước. Bước một đọc RSS: tiêu đề, tóm tắt, ảnh, đường dẫn, giờ đăng và thẻ chuyên mục. Bước hai tải phần đầu trang bài báo để lấy các thẻ chuyên mục và từ khoá do toà soạn tự gắn. Các thẻ được đổi sang chuyên mục và chuyên mục con của MIND, vì News Encoder dùng hai thông tin này. Trên 722 bài, bước hai tải được 456 trang (63\%; BBC và NY Times chặn tải tự động), và số bài phải dùng nhãn chung của nguồn cấp giảm từ 50\% xuống 34\%. Mỗi bài được mã hoá bằng chính News Encoder của mô hình.
+
+Chỉ tin còn sống mới được gợi ý, tức tin đăng trong 72 giờ trước thời điểm gợi ý; trên MIND, 93,3\% số click rơi vào tin không quá 72 giờ tuổi (Hình 2.1). Lúc chụp các hình trong mục này, kho có 722 bài, trong đó 548 tin còn sống.
+
+Bài mới chưa có người đọc thật, nên lượt đọc của bài, mục Khám phá và mục lọc cộng tác dùng một log mô phỏng ở mức từng người đọc. Người đọc mô phỏng là 2.000 người dùng MIND thật; mỗi người giữ lịch sử đọc năm 2019 và cơ cấu chuyên mục trong lịch sử đó. Với mỗi giờ trong 4 ngày gần nhất, mỗi người mở trang với xác suất theo mức hoạt động của họ (trung bình 3 lần mỗi ngày). Trang cho họ thấy 12 tin còn sống, ưu tiên tin mới, và họ bấm vào tin c với xác suất:
+
+\begin{equation*}
+p(u, c) = p_0 \cdot \mathrm{lift}(u, c) \cdot q_c \cdot e^{-\mathrm{age}(c) / 48} \tag{6.1}
+\end{equation*}
+
+trong đó lift(u, c) là tỉ lệ chuyên mục con (trọng số 70\%) và chuyên mục (30\%) của tin c trong lịch sử của u so với trung bình mọi người, $q_{c}$ là độ hấp dẫn riêng của tin (phân bố log-normal), age(c) là tuổi của tin tính bằng giờ, và $p_{0}$ được chọn để tỉ lệ click chung gần với MIND (4,1\%); log mô phỏng có tỉ lệ click 4,07\%. Mỗi lượt click gắn với một người cụ thể đã được hiển thị tin đó và mỗi người bấm một tin tối đa một lần, nên lượt đọc, danh sách tin được đọc nhiều và lọc cộng tác suy ra từ log luôn nhất quán với nhau. Lượt bấm “Đọc” thật trong demo được cộng vào log.
+
+Mô hình xếp hạng không dùng log mô phỏng: với bài mới, đầu vào độ phổ biến của mô hình là hằng số, nên mục Dành cho bạn chỉ dựa vào nội dung tin và lịch sử đọc. Lý do là phần độ phổ biến học trên MIND chủ yếu đo tỉ lệ click (tương quan hạng 0,94), mà tin mới có quá ít lượt hiển thị để ước lượng tỉ lệ này. Bảng dưới tóm tắt phần nào của demo là thật, phần nào là mô phỏng; giao diện gắn nhãn “mô phỏng” cho mọi số liệu mô phỏng.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.23\hsize\raggedright\arraybackslash}X>{\hsize=0.77\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Thành phần} & \textbf{Thật hay mô phỏng} \\
+\midrule
+Mô hình xếp hạng, vector tin, lý do gợi ý & Thật \\
+Bài báo: tiêu đề, tóm tắt, nguồn, giờ đăng, ảnh, thẻ chuyên mục & Thật, từ RSS và trang bài báo \\
+Lịch sử đọc của người dùng MIND và của người đọc mô phỏng & Thật, tuần dữ liệu năm 2019 \\
+Lượt bấm “Đọc” trong demo & Thật, lưu trong SQLite \\
+Lượt đọc bài mới của người đọc mô phỏng (dùng cho lượt đọc, Khám phá, lọc cộng tác) & Mô phỏng theo công thức (6.1) \\
+Hồ sơ mẫu (fan NBA, nhà đầu tư, ...) & Dựng từ các tin được đọc nhiều nhất của chủ đề, không phải click thật \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Chức năng cho người dùng}
+
+\begin{itemize}
+\item \textbf{Chọn người dùng.} Người dùng mới, một trong 4 hồ sơ mẫu, hoặc một người dùng MIND có lịch sử thật.
+\item \textbf{Ba mục gợi ý.} Dành cho bạn, Khám phá và Từ người đọc giống bạn (Mục 6.4).
+\item \textbf{Đọc tin.} Bấm “Đọc” thì tin được thêm vào lịch sử, lưu trong SQLite, và cả ba mục được tính lại ngay; tin lên hạng có dấu \ensuremath{\blacktriangle}.
+\item \textbf{Hồ sơ đọc.} Số tin đã đọc, tỉ trọng các chuyên mục và các tin đọc gần đây.
+\item \textbf{Gợi ý theo ràng buộc.} Người dùng chọn chuyên mục và độ mới (6 giờ, 24 giờ) cho mục Dành cho bạn. Nếu không đủ tin thoả điều kiện, hệ thống bỏ ràng buộc độ mới trước, rồi đến chuyên mục, và báo lại cho người dùng.
+\item \textbf{Bắt đầu nhanh.} Người dùng mới chọn vài chủ đề quan tâm để có hồ sơ ban đầu; mỗi chủ đề được thêm 2 tin được đọc nhiều nhất, gắn nhãn “chủ đề” và không tính là click.
+\end{itemize}
+
+\section{Ba mục gợi ý}
+
+\textbf{Dành cho bạn} gồm 10 tin theo điểm của mô hình đã huấn luyện. Hệ thống chọn ứng viên trong các tin còn sống (Mục 6.5), mô hình chấm điểm từng ứng viên, rồi bỏ các tin trùng nhau và tin trùng với tin vừa đọc (Mục 6.6) và lấy 10 tin điểm cao nhất. Mỗi tin hiển thị điểm của mô hình, lý do “Vì bạn đã đọc” (tin trong lịch sử có trọng số attention cao nhất với tin đó) và các nguồn ứng viên đã đưa nó vào danh sách. Người dùng chưa có lịch sử thì chưa có mục này, vì mô hình không có gì để biểu diễn sở thích; hệ thống mời họ chọn chủ đề hoặc đọc vài tin trong mục Khám phá.
+
+\textbf{Khám phá} gồm 5 tin còn sống có nhiều lượt đọc nhất trong 24 giờ (log mô phỏng cộng lượt đọc thật), bỏ tin người dùng đã đọc và bản tin trùng. Đây là gợi ý không cá nhân hoá, phục vụ người dùng mới và giúp người đọc thấy những tin ngoài sở thích quen thuộc.
+
+\textbf{Từ người đọc giống bạn} gồm 5 tin theo lọc cộng tác dựa trên người dùng. Mỗi người được biểu diễn bằng tập tin đã đọc S, gồm lịch sử MIND và các tin mới đã bấm. Độ giống giữa người dùng u và người đọc v là:
+
+\begin{equation*}
+\mathrm{sim}(u, v) = \frac{|S_u \cap S_v|}{\sqrt{|S_u| \cdot |S_v|}} \tag{6.2}
+\end{equation*}
+
+Hệ thống lấy K = 50 người đọc giống nhất, và điểm của một tin là tổng độ giống của những người trong K người đó đã đọc tin. Vì S chứa cả lịch sử năm 2019, người dùng MIND tìm được người giống mình qua lịch sử cũ, còn người dùng mới tìm được qua các tin mới vừa đọc. Mỗi tin hiển thị số người trong 50 người giống nhất đã đọc nó.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{figures/hinh_6_1_nguoi_dung_moi}
+\caption{Người dùng mới: chưa có mục Dành cho bạn, mục Khám phá vẫn có tin được đọc nhiều}
+\label{fig:6.1}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{figures/hinh_6_2_doc_tin}
+\caption{Sau khi người dùng mới đọc 5 tin NBA: 10 tin của mục Dành cho bạn kèm điểm, lý do và nguồn ứng viên}
+\label{fig:6.2}
+\end{figure}
+
+Hình 6.2 cho thấy sở thích hình thành ngay sau vài lượt đọc: các tin đầu đều là tin NBA, tin đầu có điểm 2,10, lý do là một tin NBA vừa đọc, và tin lên hạng có dấu \ensuremath{\blacktriangle}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{figures/hinh_6_3_kham_pha_loc_cong_tac}
+\caption{Hồ sơ mẫu “Fan bóng rổ NBA”: mục Khám phá giống nhau với mọi người, mục lọc cộng tác thay đổi theo người dùng}
+\label{fig:6.3}
+\end{figure}
+
+Với hồ sơ fan NBA, mục lọc cộng tác đưa ra những tin ngoài bóng rổ, như tin xe và tin bóng đá nữ, vì 5 đến 6 trong 50 người đọc giống nhất đã đọc chúng. Đây là điểm khác của lọc cộng tác so với gợi ý theo nội dung: nó không cần tin được gợi ý giống tin đã đọc.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{figures/hinh_6_4_nguoi_dung_mind}
+\caption{Người dùng MIND có 576 tin trong lịch sử, 73\% là thời sự: mục Dành cho bạn gồm tin chính trị và thời sự còn sống}
+\label{fig:6.4}
+\end{figure}
+
+\section{Tầng chọn ứng viên}
+
+Mỗi lần gợi ý, mô hình xếp hạng cần một tập tin để chấm điểm. Trong MIND, tập này là danh sách ứng viên do Microsoft News chọn sẵn cho từng lượt hiển thị; trong một hệ thống thật, hệ thống phải tự chọn nó từ toàn bộ kho tin. 
+
+Hệ thống chọn ứng viên trong các tin còn sống, tức các tin xuất hiện trong 72 giờ trước thời điểm gợi ý; trên dev, cửa sổ này chứa 91,7\% số tin được click. Đây cũng là cửa sổ tin còn sống của demo (Mục 6.2). Từ các tin còn sống, bốn nguồn lấy ứng viên:
+
+\begin{itemize}
+\item \textbf{Hợp sở thích (500 tin):} các tin có điểm truy xuất cao nhất,
+\end{itemize}
+
+\begin{equation*}
+r(u, c) = \max_{k = 1..K} \; \mathbf{n}_c^{\top} \mathbf{i}_k \tag{6.3}
+\end{equation*}
+
+trong đó $i_{k}$ là K = 32 vector sở thích MINER của người dùng (Mục 3.4). Điểm nội dung của mô hình là trung bình có trọng số của các tích vô hướng $n_{c}$ \ensuremath{\cdot} $i_{k}$, nên không vượt quá r(u, c): điểm truy xuất là chặn trên của phần nội dung. Truy xuất bằng nhiều vector sở thích cũng là cách hệ thống MIND của Alibaba làm ở Tmall (Li và cộng sự, 2019).
+
+\begin{itemize}
+\item \textbf{Đang nổi (1.000 tin):} nhiều click nhất trong 24 giờ trước.
+\item \textbf{Đọc cùng (100 tin):} hàng xóm đồng-click của 20 tin đọc gần nhất, trên đồ thị của các ngày trước.
+\item \textbf{Mới nhất (100 tin):} tin vừa xuất hiện, để tin mới có cơ hội được hiển thị.
+\end{itemize}
+
+Hợp các nguồn trung bình 1.512 tin. Kích thước mỗi nguồn được chọn bằng phép đo trên 10.000 lượt hiển thị có click của phần báo cáo (15.186 tin được click). Với mỗi lượt, tập ứng viên được sinh từ toàn bộ kho tin còn sống ở thời điểm đó, không dùng danh sách ứng viên của Microsoft News; recall là tỉ lệ tin được click nằm trong tập ứng viên.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.76\hsize\raggedright\arraybackslash}X>{\hsize=0.62\hsize\raggedright\arraybackslash}X>{\hsize=0.62\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Tập ứng viên} & \textbf{Số tin trung bình} & \textbf{Recall} \\
+\midrule
+Cả kho tin còn sống & 11.846 & 91,7\% \\
+Chỉ đang nổi & 1.000 & 84,6\% \\
+Chỉ hợp sở thích & 971 & 24,6\% \\
+4 nguồn, 500/500/100/100 & 1.041 & 78,1\% \\
+4 nguồn, 500/1.000/100/100 (được dùng) & 1.512 & 86,0\% \\
+4 nguồn, 2.000/2.000/100/100 & 3.646 & 90,2\% \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Recall tăng nhanh đến khoảng 1.500 ứng viên rồi chậm lại: tăng gấp đôi lên 3.646 tin chỉ thêm 4,2 điểm. Cấu hình được dùng giữ 86,0\% số tin được click, tức 94\% so với chấm toàn bộ kho. Trên CPU, sinh ứng viên mất 8,6 ms và chấm 1.512 ứng viên mất 5,5 ms, so với 23,8 ms khi chấm toàn bộ 11.846 tin.
+
+Trong cấu hình được dùng, nguồn đang nổi chứa 84,6\% số tin được click, nguồn hợp sở thích 16,2\%, nguồn mới nhất 0,1\% và nguồn đọc cùng 0\%. Con số thấp của nguồn hợp sở thích không có nghĩa nó vô ích: người dùng chỉ click được những tin Microsoft News đã hiển thị, mà các tin đó chủ yếu là tin đang nổi, nên đánh giá trên log luôn ưu ái nguồn giống cách hiển thị cũ (thiên lệch do hiển thị, exposure bias). Giá trị thật của nguồn này chỉ đo được bằng thử nghiệm trực tuyến. Nguồn đọc cùng không lấy được tin được click nào vì phần lớn tin của dev chưa có trong đồ thị đồng-click của train (mục 5.4).
+
+\section{Quy tắc lọc sau mô hình}
+
+Mô hình chấm điểm từng tin một cách độc lập, nên không ngăn được hai trường hợp làm người đọc thấy cùng một nội dung hai lần. Thứ nhất, nhiều báo cùng đưa tin về một sự kiện, và các bài này có điểm gần nhau nên cùng lọt vào đầu danh sách. Thứ hai, tin gần như trùng với tin vừa đọc còn được mô hình cộng điểm, vì thành phần “độ giống với các tin đọc gần nhất” (Mục 3.5) có trọng số dương. Vì vậy demo áp hai quy tắc sau mô hình, đều dựa trên cosine giữa hai vector tin của chính mô hình:
+
+\begin{itemize}
+\item \textbf{Bỏ bản tin trùng nhau.} Trong danh sách, tin có cosine lớn hơn 0,96 với một tin đứng trên nó bị bỏ; nếu không còn đủ tin thì nó chỉ bị đẩy xuống cuối.
+\item \textbf{Bỏ tin trùng với tin vừa đọc.} Tin có cosine lớn hơn 0,96 với một trong 20 tin mới đọc gần nhất, và đăng cách tin đó không quá 24 giờ, bị bỏ.
+\end{itemize}
+
+Điều kiện 24 giờ được thêm sau khi đo trên dev MIND-large. Trong 7,17 triệu ứng viên của phần báo cáo, chỉ 3.291 tin (0,046\%) có cosine lớn hơn 0,96 với một tin trong lịch sử, và các tin này được click nhiều hơn hẳn các tin khác:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.78\hsize\raggedright\arraybackslash}X>{\hsize=0.61\hsize\raggedright\arraybackslash}X>{\hsize=0.61\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Ứng viên gần như trùng với tin đã đọc} & \textbf{Số lượng} & \textbf{Tỉ lệ click} \\
+\midrule
+Chính tin đã đọc, được hiển thị lại & 2.574 & 12,59\% \\
+Cùng tiêu đề, mã tin khác (bài đăng lại) & 171 & 44,44\% \\
+Bài khác & 546 & 8,61\% \\
+Các ứng viên còn lại & 7.171.086 & 3,99\% \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Nhóm thứ nhất đã bị loại vì demo không gợi ý lại tin đã đọc. Nhóm thứ ba chủ yếu là các số khác nhau của một chuyên mục định kỳ, ví dụ “Bold predictions for Week 11” và Week 12, mà người đọc vẫn bấm với tỉ lệ gấp đôi bình thường. Các số của một chuyên mục định kỳ đăng cách nhau nhiều ngày (hai ví dụ trên cách nhau một tuần), nên quy tắc chỉ xét các cặp đăng cách nhau không quá 24 giờ. Trong MIND, bản tin trùng nhau trong một danh sách ứng viên rất hiếm (0,08\% số lượt), nên hai quy tắc chủ yếu có tác dụng với kho tin mới, nơi nhiều báo cùng đưa một sự kiện.
+
+\chapter{Kết luận}
+
+Đề tài đã xây dựng một hệ thống gợi ý tin tức đầy đủ thành phần, từ tiền xử lý dữ liệu, huấn luyện mô hình đến ứng dụng web minh hoạ. Hệ thống đạt AUC 71,71 trên phần báo cáo của dev và được phân tích theo từng khó khăn đặc thù của gợi ý tin tức.
+
+\section{Kết quả đạt được}
+
+\begin{itemize}
+\item Mô hình đề xuất theo khung news encoder – user encoder – click predictor, kết hợp mô hình ngôn ngữ tiền huấn luyện, biểu diễn đa góc nhìn, đa sở thích và học tương phản; số click thời gian thực được học ngay trong mạng qua cổng \ensuremath{\eta}.
+\item Hệ thống đạt AUC 71,71 \ensuremath{\pm} 0,02 trên phần báo cáo của dev, ổn định qua 3 seed. Cấu hình không dùng click đạt AUC 70,15 trên tập test của bảng xếp hạng MIND, cao hơn NRMS 2,39 điểm.
+\item Số click thời gian thực là tín hiệu quan trọng nhất (khoảng 3,9 điểm AUC, và 7,6 điểm với tin không quá 3 giờ); học tương phản và đa sở thích giúp chủ yếu người dùng có lịch sử ngắn.
+\item Mô hình tự học cách phục vụ người đọc mới (cổng \ensuremath{\eta} giảm từ 0,92 xuống 0,54 khi lịch sử dài ra) và xếp hạng tốt tin mới (AUC 74,62 với tin không quá 3 giờ tuổi).
+\item Danh sách gợi ý không lệch về tin hot, mức cá nhân hoá 0,92, và mỗi lượt gợi ý mất 1,03 ms trên CPU.
+\item Hệ thống có đủ các tầng của một hệ gợi ý thực tế: chọn ứng viên (giữ 86,0\% số tin được click), mô hình xếp hạng, quy tắc lọc sau mô hình, và ứng dụng web gợi ý trên bài báo mới kèm giải thích.
+\end{itemize}
+
+\section{Hạn chế}
+
+\textbf{Hạn chế của bộ dữ liệu:}
+
+\begin{itemize}
+\item MIND chỉ gồm log một tuần (9 đến 15/11/2019) của Microsoft News, tin tiếng Anh. Kết quả có thể khác trên trang tin khác hoặc tin tiếng Việt.
+\item Nhãn chỉ là phản hồi ngầm từ log: không biết người dùng có thực sự nhìn thấy tin không được click hay không. Danh sách ứng viên cũng do hệ thống của Microsoft News chọn sẵn.
+\item Trường History không ghi thời điểm click và không được cập nhật trong tuần ghi log, nên không đánh giá được sở thích ngắn hạn trong một phiên đọc, và các thành phần dành cho sở thích ngắn hạn chỉ được kiểm tra gián tiếp.
+\item Tập test của MIND giấu nhãn, nên hệ thống có dùng số click không đánh giá được trên test. Mọi kết quả của hệ thống chính được đo trên dev, vốn chỉ gồm một ngày.
+\end{itemize}
+
+\textbf{Hạn chế của mô hình và thực nghiệm:}
+
+\begin{itemize}
+\item Ablation có 2 seed cho phần lớn biến thể và chỉ chạy trên MIND-small, nơi 87,6\% lượt hiển thị thuộc người dùng mới; kết luận về các thành phần có đóng góp nhỏ có thể khác trên MIND-large.
+\item Cấu hình được chọn theo tài liệu và các thử nghiệm không click trước đó, chưa có bước chọn riêng cho bản có click.
+\item Lọc cộng tác hầu như không kích hoạt (0,83\% ứng viên), và 32 vector sở thích được trộn gần như đều.
+\item Chưa có đánh giá online hay người dùng thật; chưa xử lý tin giả, quyền riêng tư và các vấn đề vận hành như A/B test.
+\item Các quy tắc sau mô hình dựa trên ngưỡng cosine 0,96 và khoảng cách 24 giờ, chưa được kiểm chứng trên người dùng thật; trên MIND, tin gần như trùng với tin đã đọc lại được click nhiều hơn mức trung bình.
+\item Demo không có lưu lượng thật: lượt đọc của bài mới, mục Khám phá và mục lọc cộng tác dùng log mô phỏng theo công thức (6.1), nên hai mục này phản ánh giả định của bộ mô phỏng chứ không phải hành vi đọc thật.
+\end{itemize}
+
+\section{Hướng phát triển}
+
+\begin{enumerate}
+\item Huấn luyện lại định kỳ hoặc trực tuyến trên log của chính hệ thống, như Monolith của ByteDance hay mô hình xếp hạng chính của Twitter/X, để mô hình theo kịp hành vi đọc và thang đo lưu lượng của trang; khi đó click thật của bài mới đi thẳng vào phần độ phổ biến của mô hình và log mô phỏng của demo được thay bằng log thật.
+\item Dùng explore/exploit (contextual bandit) để đo tỉ lệ click của bài mới chưa có click, như khung Today Module của Yahoo!.
+\item Dự đoán độ phổ biến từ nội dung cho bài chưa có click như PP-Rec, và dùng đặc trưng độ phổ biến không phụ thuộc quy mô lưu lượng (ví dụ thứ hạng phần trăm của tỉ lệ click) để mô hình dùng được ở trang có lượng người đọc khác.
+\item Thêm quy tắc giảm điểm tin đã hiện mà người dùng không bấm (trên MIND, tỉ lệ click giảm từ 4,33\% xuống 2,58\% sau một lần bỏ qua, và quy tắc tăng AUC từ 71,74 lên 72,52), hoặc đưa số lần đã hiển thị vào làm đặc trưng của mô hình.
+\item Cải thiện cho người đọc mới: hỏi chủ đề quan tâm ở lần đầu, hoặc dùng ngữ cảnh của phiên đang đọc.
+\item Sửa lọc cộng tác để tín hiệu kích hoạt được, và thử bỏ phép chia \ensuremath{\surd}d khi trộn sở thích.
+\item Thử mô hình văn bản lớn hơn kèm click, vì Qwen3-Embedding-8B tăng khoảng 1,8 điểm ở bản không click, và đo chi phí mã hoá tin của nó.
+\end{enumerate}
+
+\chapter*{Tài liệu tham khảo}
+\addcontentsline{toc}{chapter}{Tài liệu tham khảo}
+
+\begin{enumerate}[label={[\arabic*]}, leftmargin=*]
+\item F. Wu et al. MIND: A Large-scale Dataset for News Recommendation. ACL, 2020.
+\item C. Wu et al. Neural News Recommendation with Multi-Head Self-Attention (NRMS). EMNLP-IJCNLP, 2019.
+\item C. Wu et al. Neural News Recommendation with Attentive Multi-View Learning (NAML). IJCAI, 2019.
+\item H. Wang et al. DKN: Deep Knowledge-Aware Network for News Recommendation. WWW, 2018.
+\item C. Wu et al. Empowering News Recommendation with Pre-trained Language Models (PLM-NR). SIGIR, 2021.
+\item T. Qi et al. PP-Rec: News Recommendation with Personalized User Interest and Time-aware News Popularity. ACL, 2021.
+\item J. Li et al. MINER: Multi-Interest Matching Network for News Recommendation. Findings of ACL, 2022.
+\item X. Xie et al. Contrastive Learning for Sequential Recommendation. ICDE, 2022.
+\item C. Wu et al. Is News Recommendation a Sequential Recommendation Task? SIGIR, 2022.
+\item S. Xiao et al. Training Large-Scale News Recommenders with Pretrained Language Models in the Loop (SpeedyFeed). KDD, 2022.
+\item B. Sarwar et al. Item-based Collaborative Filtering Recommendation Algorithms. WWW, 2001.
+\item S. Xiao et al. C-Pack: Packaged Resources To Advance General Chinese Embedding (BGE). arXiv:2309.07597, 2023.
+\item L. Wang et al. Text Embeddings by Weakly-Supervised Contrastive Pre-training (E5). arXiv:2212.03533, 2022.
+\item C. Wu et al. NPA: Neural News Recommendation with Personalized Attention. KDD, 2019.
+\item M. An et al. Neural News Recommendation with Long- and Short-term User Representations (LSTUR). ACL, 2019.
+\item Bài giảng L9, học phần Hệ gợi ý (IT4613): Hệ thống gợi ý tin tức dựa trên học sâu.
+\item Lecture note học phần Hệ gợi ý (IT4613), Chương 9: Ứng dụng deep learning: gợi ý tin tức.
+\item L. Li, W. Chu, J. Langford, R. Schapire. A Contextual-Bandit Approach to Personalized News Article Recommendation. WWW, 2010.
+\item Z. Liu et al. Monolith: Real Time Recommendation System With Collisionless Embedding Table. ORSUM Workshop, RecSys, 2022.
+\item Twitter Engineering. Twitter's Recommendation Algorithm. Blog kỹ thuật, 03/2023.
+\item P. Covington, J. Adams, E. Sargin. Deep Neural Networks for YouTube Recommendations. RecSys, 2016.
+\item C. Li et al. Multi-Interest Network with Dynamic Routing for Recommendation at Tmall. CIKM, 2019.
+\end{enumerate}
+
+\appendix
+\chapter{Phụ lục}
+
+\section{Siêu tham số của hệ thống chính}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{>{\hsize=1.26\hsize\raggedright\arraybackslash}X>{\hsize=0.74\hsize\raggedright\arraybackslash}X}
+\toprule
+\textbf{Tham số} & \textbf{Giá trị} \\
+\midrule
+Số tham số mô hình được ghi lại & 14.797.899 \\
+PLM & BAAI/bge-base-en-v1.5, fine-tune 2 tầng \\
+Số chiều vector tin & 256 \\
+Số vector sở thích & 32 \\
+Lịch sử, token văn bản & 50 tin, 48 token \\
+Mẫu âm mỗi mẫu dương & 4 \\
+Batch, epoch & 64, 2 \\
+Learning rate & 1e-4; PLM 2e-5 \\
+Trọng số loss tương phản, nhiệt độ & 0,1; 0,2 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
