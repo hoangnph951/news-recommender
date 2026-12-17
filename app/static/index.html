@@ -62,7 +62,7 @@
 
     <div class="panel onboard" id="onboard" hidden>
       <div class="onboard-title">Bạn chưa có lịch sử đọc</div>
-      <p>Chọn vài chủ đề bạn quan tâm để hệ thống dựng hồ sơ ban đầu, hoặc bấm “Đọc” ở vài tin trong mục Khám phá.</p>
+      <p>Gợi ý lúc này chủ yếu dựa vào độ phổ biến. Chọn vài chủ đề bạn quan tâm hoặc bấm “Đọc” ở vài tin để có gợi ý riêng.</p>
       <div class="chips" id="interest-chips"></div>
     </div>
 
@@ -167,8 +167,11 @@ async function loadCats() {
 async function loadInfo() {
   const info = await get("/api/info");
   $("method").textContent = `Mô hình: ${info.method}`;
-  $("crawl-status").innerHTML = info.num_fresh
-    ? `<b>${num(info.num_live)}</b> tin còn sống (đăng trong ${info.window_hours} giờ) trên ${num(info.num_fresh)} bài của ${info.sources} báo · bài mới nhất ${ago(info.newest_fresh)}`
+  const total = info.num_fresh + (info.num_test || 0);
+  $("crawl-status").innerHTML = total
+    ? `<b>${num(info.num_live)}</b> tin còn sống (đăng trong ${info.window_hours} giờ) trên ${num(total)} bài`
+      + (info.num_fresh ? ` · ${num(info.num_fresh)} bài của ${info.sources} báo, mới nhất ${ago(info.newest_fresh)}` : "")
+      + (info.num_test ? ` · ${num(info.num_test)} bài của tập test MIND (${info.test_period.join(" → ")}, đã dịch về hiện tại)` : "")
     : "Chưa có bài nào: bấm “Lấy tin mới”";
 }
 
@@ -216,6 +219,9 @@ function moveBadge(n, i) {
   return before > i ? `<span class="move up">▲ ${before - i}</span>` : "";
 }
 
+// Tin của tập test MIND không có link bài (link gốc đã chết): tiêu đề chỉ ghi nhận lượt đọc, không mở trang khác
+const titleLink = (n) => n.url ? `href="${esc(n.url)}" target="_blank" rel="noopener noreferrer"` : `tabindex="0" role="button"`;
+
 function statsLine(n) {
   if (!n.stats) return "";
   const s = n.stats, live = s.live ? `<span class="live" title="Lượt bấm thật trong demo, đã cộng vào số trên">+${s.live} thật</span>` : "";
@@ -246,7 +252,7 @@ function recItem(n, i) {
         ${moveBadge(n, i)}
         ${(n.sources || []).length ? `<span class="srcs" title="Nguồn ứng viên đã đưa tin này vào danh sách cho mô hình chấm">${n.sources.map((x) => SRC[x] || x).join(" · ")}</span>` : ""}
       </div>
-      <h3><a href="${esc(n.url)}" target="_blank" rel="noopener noreferrer" data-read="${esc(n.news_id)}">${esc(n.title)}</a></h3>
+      <h3><a ${titleLink(n)} data-read="${esc(n.news_id)}">${esc(n.title)}</a></h3>
       ${n.abstract ? `<p class="abstract">${esc(n.abstract)}</p>` : ""}
       ${statsLine(n)}
       <div class="foot">
@@ -272,14 +278,14 @@ function renderPipeline(rec) {
   if (rec.duplicates_removed) after.push(`bỏ ${rec.duplicates_removed} bản tin trùng nhau`);
   $("pipeline").innerHTML = `Chọn ${num(c.count)} ứng viên từ ${num(c.live)} tin còn sống (` +
     Object.entries(c.sources).filter(([, n]) => n).map(([k, n]) => `${SRC[k]} ${num(n)}`).join(" · ") +
-    `), mô hình chấm điểm rồi lấy 10 tin cao nhất` + (after.length ? `; ${after.join(", ")}` : "") + ".";
+    `), mô hình chấm điểm theo nội dung và độ phổ biến (mô phỏng) rồi lấy 10 tin cao nhất` + (after.length ? `; ${after.join(", ")}` : "") + ".";
   $("pipeline").hidden = false;
 }
 
 // ---- Khám phá, lọc cộng tác ----
 function listItem(n, i, meta) {
   return `<li ${catStyle(n.category)}><span class="tn">${i + 1}</span>
-    <span class="tt"><a href="${esc(n.url)}" target="_blank" rel="noopener noreferrer" data-read="${esc(n.news_id)}" title="${esc(n.title)}">${esc(n.title)}</a>
+    <span class="tt"><a ${titleLink(n)} data-read="${esc(n.news_id)}" title="${esc(n.title)}">${esc(n.title)}</a>
     <span class="tm">${esc(catName(n.category))} · ${esc(n.source)} · ${meta}</span></span>
     <button class="read small" data-read="${esc(n.news_id)}">Đọc</button></li>`;
 }

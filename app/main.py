@@ -1,14 +1,19 @@
 """Demo web: gợi ý bài báo mới (lấy từ RSS) cho một người dùng, và trang kết quả thực nghiệm.
 
 Trang gợi ý có ba mục:
-  * Dành cho bạn: 10 tin theo điểm của mô hình đã huấn luyện, kèm điểm và lý do ("vì bạn đã đọc ..." theo attention).
+  * Dành cho bạn: 10 tin theo điểm của mô hình đã huấn luyện, kèm điểm và lý do ("vì bạn đã đọc ...": các tin đã đọc đẩy điểm lên nhiều nhất).
     Trước mô hình là tầng chọn ứng viên (newsrec/candidates.py: hợp sở thích, đang nổi, đọc cùng, mới nhất); sau mô hình
     bỏ bản tin trùng nhau và tin gần như trùng với tin vừa đọc (cosine giữa hai vector tin > SAME_STORY).
   * Khám phá: 5 tin được đọc nhiều nhất trong 24 giờ.
   * Gợi ý từ người đọc giống bạn: 5 tin theo lọc cộng tác dựa trên người dùng (newsrec/usercf.py).
 Chỉ gợi ý tin còn sống: đăng trong WINDOW giờ trước "bây giờ". Bài mới chưa có ai đọc thật nên lượt đọc, "Khám phá" và
 lọc cộng tác dùng log mô phỏng ở mức từng người đọc (newsrec/simulate.py), cộng các lượt bấm thật trong demo; giao diện
-gắn nhãn "mô phỏng". Mô hình xếp hạng không dùng log này: đầu vào độ phổ biến của mô hình là hằng số với bài mới.
+gắn nhãn "mô phỏng". Nhánh độ phổ biến của mô hình cũng đọc số lượt hiển thị và click từ log này, nên thứ tự của
+"Dành cho bạn" phụ thuộc vào giả định của mô phỏng, không phải hành vi đọc thật.
+Kho tin có hai phần: bài RSS (newsrec/crawl.py) và các tin chỉ có trong tập test của MIND-large (newsrec/teststore.py,
+tuần 16 đến 22/11/2019). Giờ đăng của từng phần được dịch cùng một khoảng để bài mới nhất của phần đó trùng với lúc mở
+demo: khoảng cách giữa các bài giữ nguyên, file bài đã lưu không đổi. Phần test không có ảnh và link bài; giờ đăng của
+nó là lần hiển thị đầu tiên trong tập test.
 
 Chạy (từ thư mục gốc của repo):
     uvicorn app.main:app
@@ -20,6 +25,9 @@ Biến môi trường:
     NEWSREC_RUNS  thư mục chứa các run của hệ thống chính, tên bắt đầu bằng "full" (mặc định runs)
     NEWSREC_RUNS_SMALL  thư mục chứa các run ablation trên MIND-small, tên bắt đầu bằng "abl_" (mặc định runs_small)
     NEWSREC_CRAWL thư mục lưu bài crawl về (mặc định: thư mục "crawled" cạnh file feedback, tức data/crawled)
+    NEWSREC_TEST  thư mục kho tin tập test do `python -m newsrec.teststore` tạo (mặc định: "test_store" cạnh file feedback)
+    NEWSREC_KEEP_STATE  đặt "1" để giữ lượt đọc và chủ đề đã chọn giữa các lần chạy; mặc định demo tự xoá chúng lúc khởi
+                  động và lúc tắt (xem reset_all), nên mỗi lần chạy lại bắt đầu từ trạng thái sạch
 """
 import os
 import sqlite3
@@ -36,11 +44,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from newsrec import candidates as retrieval, crawl, heuristics, simulate
+from newsrec import candidates as retrieval, crawl, heuristics, simulate, teststore
 from newsrec.analysis import GROUPS, results_table
 from newsrec.config import load_config
 from newsrec.data import MindData
-from newsrec.model import build_model
+from newsrec.model import Popularity, build_model
 from newsrec.usercf import UserCF
 
 STATIC = Path(__file__).parent / "static"
@@ -49,8 +57,11 @@ SAME_STORY = 0.96          # cosine giữa hai vector tin: cao hơn thì coi là
 RECENT_READ = 20           # không gợi ý tin gần như trùng với ngần này tin đọc gần nhất,
 SAME_EVENT_HOURS = 24      # nếu hai bài đăng cách nhau không quá ngần này giờ (bài cách xa hơn thường là số sau của một
                            # chuyên mục định kỳ, ví dụ "Week 11" và "Week 12": trên MIND người đọc vẫn bấm, xem runs/heuristics.md)
-SIM_READERS = 2000         # số người dùng MIND thật làm người đọc mô phỏng
+SIM_READERS = 20000        # số người dùng MIND thật làm người đọc mô phỏng; mỗi người bấm ~6 tin mới, nên kho ~13.500 tin sống
+                           # cần cỡ này để đa số tin có người đọc (2.000 người: 83% tin sống không có lượt đọc nào)
+ENCODE_CHUNK = 1000        # số bài mã hoá giữa hai lần lưu cache vector
 K_FOR_YOU, K_EXPLORE, K_CF = 10, 5, 5
+REASON_MIN_SHARE = 0.1     # tin đã đọc chỉ được nêu làm lý do nếu đóng góp ít nhất ngần này phần tổng đóng góp dương
 CANDIDATE_SIZES = retrieval.SIZES  # 500 hợp sở thích, 1.000 đang nổi, 100 đọc cùng, 100 mới nhất
 # Người dùng mẫu: hồ sơ đọc dựng từ các bài được đọc nhiều nhất của chủ đề (chuyên mục, chuyên mục con)
 PERSONAS = {
@@ -64,10 +75,11 @@ SEEDS_PER_CATEGORY = 2  # và cho mỗi chuyên mục người dùng mới chọ
 
 
 class Recommender:
-    def __init__(self, data_dir, run_dir, feedback_db, crawl_dir=None):
+    def __init__(self, data_dir, run_dir, feedback_db, crawl_dir=None, test_dir=None):
         self.lock = threading.RLock()         # FastAPI chạy các request trên nhiều luồng
         self.crawl_lock = threading.Lock()    # mỗi lúc chỉ một lượt crawl
         self.crawl_dir = Path(crawl_dir or Path(feedback_db).parent / "crawled")
+        self.test_dir = Path(test_dir or Path(feedback_db).parent / "test_store")
         self.data = MindData(data_dir)
         self.meta = self.data.meta
         self.user_ids = self.meta["users"]
@@ -75,7 +87,10 @@ class Recommender:
         self._index_last_impressions()
         self.category = np.array(self.meta["category"], dtype=object)  # tên chuyên mục, bài crawl được nối thêm
         self.n_mind = self.data.info["num_news"]  # chỉ số >= n_mind là bài crawl
-        self.fresh = {}  # chỉ số tin -> bài crawl (nguồn, giờ đăng, ảnh, thẻ)
+        self.fresh = {}  # chỉ số tin -> bài mới (RSS hoặc tập test): nguồn, giờ đăng, ảnh, thẻ
+        self.shift = 0.0  # số giây cộng vào giờ đăng thật của bài RSS để kho tin thành "tin vừa đăng"
+        self.test_shift = None  # như trên cho kho tin tập test (tuần 11/2019); đặt một lần lúc nạp, không trượt theo giờ
+        self.pub = np.zeros(0)  # giờ đăng sau khi dịch của từng bài mới, theo chỉ số - n_mind
 
         run = Path(run_dir)
         self.run_dir, self.encoder, self.model = run, None, None
@@ -99,11 +114,13 @@ class Recommender:
             self.interests.setdefault(user, []).append(category)
 
         self._readers()
-        articles = crawl.load_articles(self.crawl_dir)
-        if sum(crawl.relabel(a) for a in articles):  # bài lưu từ bản cũ: gán lại nhãn theo bảng hiện tại
-            crawl.save_articles(self.crawl_dir, articles)
-        if articles:
-            self.add_articles(articles, self._vectors(articles))
+        rss = crawl.load_articles(self.crawl_dir)
+        if sum(crawl.relabel(a) for a in rss):  # bài lưu từ bản cũ: gán lại nhãn theo bảng hiện tại
+            crawl.save_articles(self.crawl_dir, rss)
+        test = crawl.load_articles(self.test_dir)
+        if rss or test:
+            vectors = [self._vectors(rss, self.crawl_dir), self._vectors(test, self.test_dir)]
+            self.add_articles(rss + test, None if self.model is None else np.concatenate(vectors))
         else:
             self._simulate()
         self._load_clicks()
@@ -154,13 +171,16 @@ class Recommender:
         stat = (self.run_dir / "best.pt").stat()
         return f"{self.run_dir.name}:{stat.st_size}:{int(stat.st_mtime)}"
 
-    def _vectors(self, articles):
-        """Vector của bài crawl, lấy từ cache (vecs.npz) và chỉ mã hoá những bài chưa có. None nếu không có mô hình."""
+    def _vectors(self, articles, directory):
+        """Vector của các bài trong `directory`, lấy từ cache (vecs.npz ở đó) và chỉ mã hoá những bài chưa có.
+        None nếu không có mô hình."""
         if self.model is None:
             return None
+        if not articles:
+            return np.zeros((0, self.vecs.shape[1]), np.float32)
         # Khoá gồm cả nhãn: vector phụ thuộc chuyên mục, nên đổi nhãn thì phải mã hoá lại bài đó
         label = lambda a: f"{a['news_id']}|{a['category']}|{a['subcategory']}"  # noqa: E731
-        cache, path, key = {}, self.crawl_dir / "vecs.npz", self._run_key()
+        cache, path, key = {}, Path(directory) / "vecs.npz", self._run_key()
         if path.exists():
             with np.load(path) as f:
                 if str(f["run"]) == key:  # đổi mô hình thì mã hoá lại
@@ -171,10 +191,15 @@ class Recommender:
                 from newsrec.encode import ArticleEncoder
 
                 self.encoder = ArticleEncoder(self.cfg, self.data, self.run_dir)
-            cache.update(zip((label(a) for a in missing), self.encoder(missing)))
-            cache = {label(a): cache[label(a)] for a in articles}  # bỏ vector của nhãn cũ
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name("vecs.tmp.npz")
+            for start in range(0, len(missing), ENCODE_CHUNK):  # lưu từng đoạn: kho lớn mã hoá lâu, bị ngắt thì không mất hết
+                part = missing[start : start + ENCODE_CHUNK]
+                cache.update(zip((label(a) for a in part), self.encoder(part)))
+                np.savez(tmp, run=key, ids=np.array(list(cache)), vecs=np.stack(list(cache.values())))
+                tmp.replace(path)
+                print(f"mã hoá {min(start + ENCODE_CHUNK, len(missing)):,}/{len(missing):,} bài mới ({path.parent.name})", flush=True)
+            cache = {label(a): cache[label(a)] for a in articles}  # bỏ vector của nhãn cũ
             np.savez(tmp, run=key, ids=np.array(list(cache)), vecs=np.stack(list(cache.values())))
             tmp.replace(path)
         return np.stack([cache[label(a)] for a in articles])
@@ -190,18 +215,41 @@ class Recommender:
                                    ("category", "category"), ("subcategory", "subcategory"), ("url", "url")):
                     m[key].append(a[field])
             self.category = np.append(self.category, np.array([a["category"] for a in articles], dtype=object))
+            self._set_times()
             if vectors is not None:
                 self.vecs = torch.cat([self.vecs, torch.from_numpy(vectors.astype(np.float32))])
             self._simulate()
 
+    def _set_times(self):
+        """Dịch giờ đăng của từng kho tin về gần lúc mở demo: bài mới nhất của kho trùng với "bây giờ". Kho RSS tính lại
+        mỗi lần lấy tin mới; kho tập test chỉ tính một lần, để các bài của nó già đi theo giờ thật."""
+        now = time.time()
+        rss = [a["published"] for a in self.fresh.values() if a.get("corpus") != teststore.CORPUS]
+        test = [a["published"] for a in self.fresh.values() if a.get("corpus") == teststore.CORPUS]
+        self.shift = max(0.0, now - max(rss)) if rss else 0.0
+        if test and self.test_shift is None:
+            self.test_shift = now - max(test)
+        self.pub = np.array([self.fresh[i]["published"] + self._shift_of(self.fresh[i])
+                             for i in range(self.n_mind, self.n_mind + len(self.fresh))], dtype=float)
+
+    def _shift_of(self, article):
+        return self.test_shift if article.get("corpus") == teststore.CORPUS else self.shift
+
     def clock(self):
         """"Bây giờ" của demo: giờ thật, nhưng không quá 2 giờ sau bài mới nhất, để kho tin chưa kịp lấy lại vẫn dùng được."""
-        newest = max((a["published"] for a in self.fresh.values()), default=time.time())
+        newest = self.pub.max() if len(self.pub) else time.time()
         return min(time.time(), newest + 2 * 3600)
+
+    def published(self, idx):
+        """Giờ đăng dùng trong demo (đã dịch về gần lúc mở demo)."""
+        if int(idx) not in self.fresh:
+            raise KeyError(idx)
+        return float(self.pub[int(idx) - self.n_mind])
 
     def _simulate(self):
         """Log mô phỏng trên toàn bộ bài crawl, và lọc cộng tác dựng từ lịch sử MIND + bài mới mà người đọc mô phỏng đã bấm."""
-        articles = [self.fresh[self.n_mind + r] for r in range(len(self.fresh))]
+        articles = [{**self.fresh[i], "published": self.published(i)}
+                    for i in range(self.n_mind, self.n_mind + len(self.fresh))]
         self.sim = simulate.Simulation(articles, self.reader_cat, self.cats, self.reader_sub, self.subs, self.clock())
         self.sim_reads, self.sim_shows = self.sim.reads(len(articles))
         clicked = self.sim.clicked_by_user(len(self.reader_ids))
@@ -226,26 +274,28 @@ class Recommender:
             return None
         try:
             start = time.time()
-            old = list(self.fresh.values())
-            articles, errors = crawl.crawl(fetch=fetch, existing=old)
-            new = crawl.unique(articles, old)
+            old = self._rss()
+            articles, errors = crawl.crawl(fetch=fetch, existing=list(self.fresh.values()))
+            new = crawl.unique(articles, list(self.fresh.values()))
             if new:
-                vectors = self._vectors(old + new)
+                vectors = self._vectors(old + new, self.crawl_dir)
                 with self.lock:
                     self.add_articles(new, None if vectors is None else vectors[len(old):])
-                crawl.save_articles(self.crawl_dir, list(self.fresh.values()))
-            return {"added": len(new), "total": len(self.fresh), "errors": errors,
+                crawl.save_articles(self.crawl_dir, self._rss())
+            return {"added": len(new), "total": len(self._rss()), "errors": errors,
                     "pages": sum(a.get("page") == "ok" for a in new), "seconds": round(time.time() - start, 1)}
         finally:
             self.crawl_lock.release()
 
+    def _rss(self):
+        return [a for a in self.fresh.values() if a.get("corpus") != teststore.CORPUS]
+
     # ---- số liệu của bài ----
     def age_hours(self, ids):
-        published = np.array([self.fresh[int(i)]["published"] for i in ids], dtype=float)
-        return (self.clock() - published) / 3600
+        return (self.clock() - self.pub[np.asarray(ids, dtype=np.int64) - self.n_mind]) / 3600
 
     def live(self):
-        """Tin còn sống: bài crawl đăng trong WINDOW giờ trước "bây giờ"."""
+        """Tin còn sống: bài mới (RSS hoặc tập test) đăng trong WINDOW giờ trước "bây giờ"."""
         ids = np.arange(self.n_mind, len(self.meta["news_ids"]))
         return ids[self.age_hours(ids) <= WINDOW] if len(ids) else ids
 
@@ -265,11 +315,33 @@ class Recommender:
                     seen.add((user, idx))
         return reads, readers
 
+    def popularity_scores(self, ids):
+        """f_pop của các bài crawl: MLP độ phổ biến của mô hình, đầu vào là số hiển thị và click theo giờ lấy từ log mô
+        phỏng cộng lượt bấm thật trong demo. Trả về [1, C], hoặc None nếu mô hình không có nhánh độ phổ biến."""
+        if self.model.popularity is None:
+            return None
+        hours, sim = simulate.HOURS, self.sim
+        shows = np.zeros((len(self.fresh), hours), dtype=np.int32)  # cột cuối là giờ gần nhất
+        clicks = np.zeros_like(shows)
+        np.add.at(shows, (sim.item, hours - 1 - sim.hour), 1)
+        np.add.at(clicks, (sim.item[sim.click], hours - 1 - sim.hour[sim.click]), 1)
+        now = time.time()
+        for _, idx, ts in self.real:
+            ago = max(0, int((now - ts) // 3600))
+            if ago < hours and idx >= self.n_mind:
+                shows[idx - self.n_mind, hours - 1 - ago] += 1
+                clicks[idx - self.n_mind, hours - 1 - ago] += 1
+        table = Popularity(clicks, shows, use_clicks=self.model.popularity.use_clicks)
+        table.mlp = self.model.popularity.mlp
+        local = torch.as_tensor(np.asarray(ids) - self.n_mind, dtype=torch.long).unsqueeze(0)
+        return table(local, torch.tensor([hours]))
+
     def news(self, idx, **extra):
         m, a = self.meta, self.fresh.get(idx, {})
         out = {"news_id": m["news_ids"][idx], "title": m["title"][idx], "abstract": m["abstract"][idx],
                "category": m["category"][idx], "subcategory": m["subcategory"][idx], "url": m["url"][idx],
-               "fresh": bool(a), "source": a.get("source"), "published": a.get("published"), "image": a.get("image"),
+               "fresh": bool(a), "corpus": a.get("corpus"), "source": a.get("source"), "published": self.published(idx) if a else None,
+               "image": a.get("image"),
                "tags": (a.get("section") or []) + (a.get("tags") or []) if a else []}
         if a:
             reads, readers = self.reads24([idx])
@@ -324,9 +396,9 @@ class Recommender:
     def for_you(self, user, history, k=K_FOR_YOU, categories=None, max_age_hours=None):
         """Dành cho bạn: tầng chọn ứng viên -> điểm của mô hình -> bỏ tin trùng nhau và trùng với tin vừa đọc."""
         empty = {"items": [], "relaxed": [], "candidates": None, "near_read_removed": 0, "duplicates_removed": 0}
-        if self.model is None or not history:
-            return empty
         ids = self.live()
+        if self.model is None or not len(ids):
+            return empty
         valid = ~np.isin(ids, history)
         mask, relaxed = self.constrain(ids, valid, k, categories, max_age_hours)
         ids = ids[mask]
@@ -336,7 +408,8 @@ class Recommender:
             return {**empty, "relaxed": relaxed, "near_read_removed": int(near.sum())}
         recent = history[-self.max_history:]
         hist = torch.zeros(1, self.max_history, dtype=torch.long)
-        hist[0, -len(recent):] = torch.tensor(recent)
+        if recent:  # người mới: lịch sử rỗng, mô hình dùng vector mặc định và cổng eta nghiêng về độ phổ biến
+            hist[0, -len(recent):] = torch.tensor(recent)
         hist_vecs = self.vecs[hist]
         reads, _ = self.reads24(ids)
         allowed = set(ids.tolist())
@@ -349,23 +422,44 @@ class Recommender:
             "newest": -self.age_hours(ids),
         }
         cands, picked = retrieval.generate(ids, signals, CANDIDATE_SIZES)
-        # Bài mới chưa có số liệu phổ biến và đồng-click trong dữ liệu của mô hình: đưa chỉ số 0 (hằng số cho mọi bài)
+        # Bài mới không có trong đồ thị đồng-click của MIND: đưa chỉ số 0. Độ phổ biến lấy từ log mô phỏng.
         c = torch.from_numpy(cands).unsqueeze(0)
         out = self.model.score_vectors(hist_vecs, hist, self.vecs[c], torch.zeros_like(c), torch.tensor([0]),
-                                       return_weights=True)
+                                       return_weights=True, popularity=self.popularity_scores(cands))
         scores, weights = out["scores"][0].numpy(), out["weights"][0]
         order = np.argsort(-scores, kind="stable")
         top, n_dup = self.distinct(cands[order[: k * 5]].tolist(), k)
         pos = {int(i): p for p, i in enumerate(cands)}
+        counts = {name: sum(1 for v in picked.values() if name in v) for name in CANDIDATE_SIZES}
+        # Nhãn nguồn chỉ có nghĩa khi nguồn đó đã loại bớt tin; nguồn lấy hết mọi tin thì gắn cho tin nào cũng như nhau
+        # (ví dụ lọc một chuyên mục chỉ còn 13 tin trong khi hạn mức mỗi nguồn là 100 đến 1.000)
+        selective = {name for name, n in counts.items() if n < len(ids)}
+        contrib = self.model.history_contributions(hist_vecs, hist, self.vecs[c], out["weights"])
         items = []
         for i in top:
-            w = weights[pos[i]] if weights.dim() == 2 else weights  # candidate-aware: trọng số riêng cho từng tin
-            titles = [self.meta["title"][int(hist[0, p])] for p in torch.argsort(w, descending=True).tolist() if hist[0, p] != 0]
-            items.append(self.news(i, score=round(float(scores[pos[i]]), 3), because=list(dict.fromkeys(titles))[:3],
-                                   sources=picked.get(i, [])))
-        counts = {name: sum(1 for v in picked.values() if name in v) for name in CANDIDATE_SIZES}
+            p = pos[i]
+            because = self.because(hist[0], None if contrib is None else contrib[0, p],
+                                   weights[p] if weights.dim() == 2 else weights)  # candidate-aware: riêng cho từng tin
+            items.append(self.news(i, score=round(float(scores[p]), 3), because=because,
+                                   sources=[s for s in picked.get(i, []) if s in selective]))
         return {"items": items, "relaxed": relaxed, "near_read_removed": int(near.sum()), "duplicates_removed": n_dup,
                 "candidates": {"live": int(len(self.live())), "count": int(len(cands)), "sources": counts}}
+
+    def because(self, hist_row, contrib, weights):
+        """Tin đã đọc làm tin này được điểm cao ("Vì bạn đã đọc"), mạnh nhất trước, tối đa 3 tin.
+
+        contrib: đóng góp của từng tin đã đọc vào điểm nội dung (NewsRecModel.history_contributions). Chỉ giữ tin đóng góp
+        dương và ít nhất REASON_MIN_SHARE tổng phần dương, vì tin kéo điểm xuống hay chỉ nhích điểm không phải là lý do.
+        Không có tin nào đủ mạnh thì không nêu lý do. contrib là None (user encoder không phân rã được) thì xếp theo
+        trọng số attention, giống cách giải thích trước đây."""
+        valid = hist_row != 0
+        if contrib is None:
+            score, keep = weights, valid
+        else:
+            score = contrib.masked_fill(~valid, 0)  # vị trí đệm không phải tin đã đọc, không tính vào tổng
+            keep = valid & (score > REASON_MIN_SHARE * score.clamp(min=0).sum())
+        order = torch.argsort(score, descending=True).tolist()
+        return list(dict.fromkeys(self.meta["title"][int(hist_row[p])] for p in order if keep[p]))[:3]
 
     def explore(self, user, history, k=K_EXPLORE):
         """Khám phá: tin được đọc nhiều nhất trong 24 giờ (chưa đọc, bỏ bản tin trùng nhau)."""
@@ -452,6 +546,16 @@ class Recommender:
             self.db.commit()
             self._load_clicks()
 
+    def reset_all(self):
+        """Đưa demo về trạng thái trước khi thao tác: xoá lượt đọc và chủ đề của mọi người dùng (trong file và trong bộ
+        nhớ). Không đụng đến bài đã lấy (data/crawled), kho tin tập test và log mô phỏng: đó là dữ liệu, không phải thao tác."""
+        with self.lock:
+            self.interests = {}
+            self.db.execute("DELETE FROM clicks")
+            self.db.execute("DELETE FROM interests")
+            self.db.commit()
+            self._load_clicks()
+
     def sample_users(self, limit):
         """Một số người dùng MIND có lịch sử dài để demo (không thuộc nhóm người đọc mô phỏng)."""
         rng = np.random.default_rng(0)
@@ -469,13 +573,22 @@ def get_recommender():
         os.environ.get("NEWSREC_RUN", "runs/full_seed42"),
         os.environ.get("NEWSREC_FEEDBACK", "data/feedback.db"),
         os.environ.get("NEWSREC_CRAWL"),
+        os.environ.get("NEWSREC_TEST"),
     )
+
+
+def reset_enabled():
+    return os.environ.get("NEWSREC_KEEP_STATE") != "1"
 
 
 @asynccontextmanager
 async def preload(app):
-    get_recommender()  # nạp mô hình lúc khởi động để lần mở trang đầu tiên không phải chờ
+    rec = get_recommender()  # nạp mô hình lúc khởi động để lần mở trang đầu tiên không phải chờ
+    if reset_enabled():
+        rec.reset_all()      # phòng lần trước bị tắt đột ngột (đóng cửa sổ dòng lệnh) nên chưa kịp xoá
     yield
+    if reset_enabled():
+        rec.reset_all()      # tắt demo (Ctrl+C) thì trả về trạng thái ban đầu để demo lại
 
 
 app = FastAPI(title="News Recommender", lifespan=preload)
@@ -506,11 +619,14 @@ def results_page():
 def info():
     rec = get_recommender()
     with rec.lock:
-        fresh = list(rec.fresh.values())
+        fresh = rec._rss()
+        test = [a["published"] for a in rec.fresh.values() if a.get("corpus") == teststore.CORPUS]
         live = int(len(rec.live()))
-        ctr = rec.sim.ctr() if fresh else 0.0
-    return {"method": rec.method, "num_fresh": len(fresh), "num_live": live, "window_hours": WINDOW,
-            "newest_fresh": max((a["published"] for a in fresh), default=None),
+        ctr = rec.sim.ctr() if rec.fresh else 0.0
+    day = lambda t: time.strftime("%d/%m/%Y", time.gmtime(t))  # noqa: E731
+    return {"method": rec.method, "num_fresh": len(fresh), "num_test": len(test), "num_live": live,
+            "window_hours": WINDOW, "newest_fresh": max((a["published"] for a in fresh), default=None),
+            "test_period": [day(min(test)), day(max(test))] if test else None,
             "sources": len({a["source"] for a in fresh}), "readers": len(rec.reader_ids), "sim_ctr": round(ctr, 4)}
 
 

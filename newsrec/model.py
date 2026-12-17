@@ -543,7 +543,8 @@ class NewsRecModel(nn.Module):
         return self.news_encoder(uniq)[inv]
 
     # --- chấm điểm khi đã có vector tin
-    def score_vectors(self, hist_vecs, hist_ids, cand_vecs, cand_ids, time, return_weights=False):
+    def score_vectors(self, hist_vecs, hist_ids, cand_vecs, cand_ids, time, return_weights=False, popularity=None):
+        """popularity: điểm phổ biến [B, C] tính sẵn bên ngoài (demo, cho bài không có trong số liệu của MIND)."""
         hist_mask = hist_ids != 0
         user, weights = self.user_encoder(hist_vecs, hist_mask)
         reg = None
@@ -562,7 +563,9 @@ class NewsRecModel(nn.Module):
         if self.popularity is not None:
             hist_len = hist_mask.sum(1, keepdim=True).float()
             eta = torch.sigmoid(self.gate(torch.cat([user.float(), torch.log1p(hist_len)], dim=-1)))
-            scores = (1 - eta) * scores + eta * self.popularity(cand_ids, time)
+            if popularity is None:
+                popularity = self.popularity(cand_ids, time)
+            scores = (1 - eta) * scores + eta * popularity
         out = {"scores": scores, "user": user}
         if self.popularity is not None:
             out["eta"] = eta.squeeze(-1)  # mức dựa vào độ phổ biến của từng người dùng (0: hoàn toàn cá nhân hoá)
@@ -571,6 +574,22 @@ class NewsRecModel(nn.Module):
         if return_weights:
             out["weights"] = weights
         return out
+
+    def history_contributions(self, hist_vecs, hist_ids, cand_vecs, weights):
+        """Phần của từng tin đã đọc trong điểm nội dung của từng ứng viên: [B, C, H], tổng theo H đúng bằng điểm nội dung.
+
+        Điểm nội dung = u . c với u = tổng_j w_j x_j (x_j: vector tin đã đọc cộng vector vị trí), nên đóng góp của tin j
+        là w_j * (x_j . c). Khác trọng số w_j: đóng góp âm khi tin j kéo ứng viên ra xa. Chỉ đúng với user encoder
+        miner và mean, nơi vector người dùng là tổng có trọng số của chính các vector lịch sử; loại khác trả về None.
+        weights: [B, C, H] (candidate-aware) hoặc [B, H], đúng như score_vectors(return_weights=True) trả về."""
+        enc = self.user_encoder
+        if enc.kind not in ("miner", "mean"):
+            return None
+        mask = (hist_ids != 0).clone()
+        mask[:, -1] = True  # cùng quy ước với UserEncoder
+        x = enc.add_position(hist_vecs, mask)
+        w = weights if weights.dim() == 3 else weights.unsqueeze(1)
+        return w * torch.einsum("bhd,bcd->bch", x, cand_vecs)
 
     def forward(self, batch):
         hist, cands = batch["history"], batch["candidates"]

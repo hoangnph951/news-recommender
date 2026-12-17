@@ -1,9 +1,11 @@
 """Chụp các hình 6.1 đến 6.5 của báo cáo trên một server demo đang chạy.
 
 Cần playwright (pip install playwright) và trình duyệt Edge có sẵn trên Windows (hoặc đổi CHANNEL thành "chrome").
-Nên chạy server với file lượt đọc tạm để không ghi vào data/feedback.db, ví dụ (PowerShell):
+Nên chạy server với file lượt đọc tạm để không ghi vào data/feedback.db, và chỉ rõ thư mục kho tin RSS và kho tin tập test
+(mặc định chúng nằm cạnh file lượt đọc), ví dụ (PowerShell):
 
     $env:NEWSREC_FEEDBACK = "$env:TEMP\\demo\\feedback.db"; $env:NEWSREC_CRAWL = "data\\crawled"
+    $env:NEWSREC_TEST = "data\\test_store"
     uvicorn app.main:app --port 8765
     python scripts/demo_screenshots.py --url http://127.0.0.1:8765
 
@@ -13,6 +15,7 @@ Hình 6.5: trang kết quả thực nghiệm.
 """
 import argparse
 import json
+import urllib.request
 from pathlib import Path
 
 from PIL import Image
@@ -25,14 +28,15 @@ WIDTH, HEIGHT = 1440, 1000
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", default="http://127.0.0.1:8765")
-    parser.add_argument("--crawled", default="data/crawled", help="thư mục kho tin mới mà server đang dùng")
     parser.add_argument("--out", default="docs/figures")
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    articles = json.loads((Path(args.crawled) / "articles.json").read_text(encoding="utf-8"))
-    nba = [a["news_id"] for a in sorted(articles, key=lambda a: -a["published"])
-           if a.get("subcategory") == "basketball_nba"][:5]
+    # 5 tin bóng rổ (NBA) còn sống mà mô hình xếp cao nhất cho hồ sơ mẫu NBA: người dùng mới sẽ "đọc" các tin này
+    suggested = json.loads(urllib.request.urlopen(args.url + "/api/recommend?user_id=demo:nba&k=30", timeout=120).read())
+    nba = [i["news_id"] for i in suggested["items"] if i["subcategory"] == "basketball_nba"][:5]
+    if len(nba) < 5:
+        raise SystemExit(f"chỉ tìm được {len(nba)} tin bóng rổ trong gợi ý của hồ sơ NBA")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(channel=CHANNEL, headless=True)

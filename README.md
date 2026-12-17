@@ -95,6 +95,13 @@ python -m newsrec.experiments                            # xem toàn bộ thực
 Cache PLM 768 chiều chiếm khoảng 5 GB (small) và 12 GB (large); đặt `NEWSREC_PLM_CACHE` để lưu ra
 thư mục khác, `model.plm.cache_device=mmap` nếu thiếu RAM.
 
+**Phân tích sau huấn luyện** (CPU, trên phần báo cáo của dev; số liệu của mục 5 trong báo cáo):
+
+```bash
+python -m newsrec.aspects        # AUC theo nhóm người dùng, tuổi tin, ngoài độ chính xác
+python -m newsrec.new_items      # tin mới và tin chưa có click có được xếp tốt không -> runs/new_items.md
+```
+
 Mỗi run nằm trong `runs/<tên>_seed<seed>/`: `config.yaml`, `best.pt`, `metrics.json`, `dev_scores.npy`,
 `news_vecs.npy`. Huấn luyện tự lưu `last.pt` khi chạm `train.time_limit_hours`; chạy lại cùng lệnh để tiếp tục.
 
@@ -128,14 +135,15 @@ uvicorn app.main:app
 Mở http://127.0.0.1:8000. Demo gợi ý **bài báo mới** (lấy từ RSS) với ba mục:
 
 - **Dành cho bạn:** 10 tin theo điểm của mô hình (run trong `NEWSREC_RUN`, mặc định `runs/full_seed42`), kèm điểm, lý do
-  "Vì bạn đã đọc…" (attention) và nguồn ứng viên. Trước mô hình là tầng chọn ứng viên, sau mô hình bỏ bản tin trùng nhau và
+  "Vì bạn đã đọc…" (tin đã đọc đóng góp dương nhiều nhất vào điểm nội dung) và nguồn ứng viên (chỉ hiện khi nguồn đã loại bớt tin). Trước mô hình là tầng chọn ứng viên, sau mô hình bỏ bản tin trùng nhau và
   tin trùng với tin vừa đọc.
 - **Khám phá:** 5 tin được đọc nhiều nhất trong 24 giờ.
 - **Từ người đọc giống bạn:** 5 tin theo lọc cộng tác dựa trên người dùng ([newsrec/usercf.py](newsrec/usercf.py)).
 
 Chỉ gợi ý tin còn sống (đăng trong 72 giờ; trên MIND 93,3% số click rơi vào tin <= 72 giờ). Có bộ lọc chuyên mục, độ mới
 (gợi ý dựa trên ràng buộc, báo lại nếu phải nới lỏng), chọn chủ đề cho người mới, 4 hồ sơ mẫu và người dùng MIND có lịch sử
-thật. Click được lưu vào `data/feedback.db`. Trang `/results` hiển thị hệ thống chính (`runs/full_seed*`) và ablation trên
+thật. Click và chủ đề đã chọn được lưu vào `data/feedback.db`, nhưng demo tự xoá chúng mỗi lần khởi động và tắt (Ctrl+C) để chạy lại
+luôn từ trạng thái sạch; đặt `NEWSREC_KEEP_STATE=1` để giữ lại. Trang `/results` hiển thị hệ thống chính (`runs/full_seed*`) và ablation trên
 MIND-small (`runs_small/abl_*`), cùng giao thức với báo cáo. Kịch bản trình bày: [docs/kich-ban-demo.md](docs/kich-ban-demo.md).
 
 **Lấy tin mới:** bấm "Lấy tin mới" (hoặc `python -m newsrec.crawl`). Bài lấy từ RSS của các báo tiếng Anh
@@ -145,11 +153,27 @@ dùng nhãn chung của nguồn cấp giảm từ 363 (50%) xuống 247 (34%). B
 mã hoá bằng chính news encoder ([newsrec/encode.py](newsrec/encode.py)) và lưu ở `data/crawled/`.
 
 **Người đọc mô phỏng** ([newsrec/simulate.py](newsrec/simulate.py)). Bài mới chưa có người đọc thật, nên lượt đọc, Khám phá và
-lọc cộng tác dùng log mô phỏng ở mức từng người đọc: 2.000 người dùng MIND thật (giữ lịch sử 2019 và cơ cấu chuyên mục) mở
+lọc cộng tác dùng log mô phỏng ở mức từng người đọc: 20.000 người dùng MIND thật (giữ lịch sử 2019 và cơ cấu chuyên mục) mở
 trang theo giờ trong 4 ngày, thấy 12 tin còn sống và bấm với xác suất theo độ hợp chuyên mục, độ hấp dẫn của bài và tuổi bài
 (tỉ lệ click khoảng 4% như MIND). Mỗi click gắn với một người đã được hiển thị tin đó, nên các số liệu nhất quán với nhau.
-Mô hình xếp hạng không dùng log này: phần độ phổ biến của nó học trên MIND gần như chỉ đo tỉ lệ click (Spearman 0,94), mà tin
-mới có quá ít lượt hiển thị để ước lượng tỉ lệ click, nên với tin mới đầu vào độ phổ biến là hằng số.
+Nhánh độ phổ biến của mô hình xếp hạng nhận số lượt hiển thị và click theo giờ từ log này (cộng lượt bấm thật), nên người mới
+cũng có "Dành cho bạn". Nhánh này học trên MIND gần như chỉ đo tỉ lệ click (Spearman 0,94), mà tin mới ở đây chỉ có ít lượt
+hiển thị: thứ tự vì thế phản ánh giả định của mô phỏng, không phải hành vi đọc thật, và không dùng để đánh giá độ chính xác.
+
+Khi khởi động, demo dịch giờ đăng của từng kho cùng một khoảng để bài mới nhất của kho đó trùng với lúc mở: không cần bấm
+"Lấy tin mới" để có tin còn sống. File bài đã lưu không đổi.
+
+**Kho tin của tập test MIND-large** ([newsrec/teststore.py](newsrec/teststore.py)). Ngoài bài RSS, demo nạp các tin chỉ xuất
+hiện trong tuần test (16 đến 22/11/2019), tức tin mà mô hình chưa từng có vector. MIND không ghi giờ đăng, nên giờ đăng là lần
+hiển thị đầu tiên của tin trong tập test, và chỉ lấy tin xuất hiện lần đầu trong 96 giờ cuối của tuần (ở những ngày đầu,
+tin cũ lần đầu có mặt trong test sẽ bị tính nhầm là tin mới): 17.110 tin. Kho này được dịch về hiện tại riêng, một lần lúc
+khởi động, nên các bài của nó già đi theo giờ thật; không đụng đến kho RSS và file `data/crawled/`. Tin test không có ảnh và
+link bài (link gốc của MIND đã chết), tiêu đề chỉ ghi nhận lượt đọc. Chạy một lần để tạo kho, lần khởi động đầu tiên sẽ mã hoá
+vector (CPU khoảng 29 bài/giây, lưu cache theo đoạn nên bị ngắt vẫn chạy tiếp được):
+
+    python scripts/download_mind.py --size large          # hoặc tự đặt MINDlarge_test vào data/raw/mind_large/test
+    python -m newsrec.teststore --raw data/raw/mind_large/test --out data/test_store
+    uvicorn app.main:app
 
 **Tầng chọn ứng viên** ([newsrec/candidates.py](newsrec/candidates.py)). Như YouTube và Twitter/X, mô hình xếp hạng không chấm
 cả kho: 4 nguồn truy xuất (500 hợp sở thích theo max tích vô hướng với 32 vector sở thích MINER, 1.000 đang nổi, 100 đọc cùng,

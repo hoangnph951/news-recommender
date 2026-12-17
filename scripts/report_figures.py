@@ -154,7 +154,7 @@ def fig_short_term():
     b.set_xlabel("Vị trí trong lịch sử, tính từ tin đọc gần nhất")
     b.set_ylabel("AUC khi chỉ dùng độ giống\nvới tin ở vị trí đó")
     b.set_title("(b) Tin cuối lịch sử dự báo click kém nhất", loc="left", color=TEXT)
-    fig.savefig(OUT / "hinh_5_3_so_thich_ngan_han.png")
+    fig.savefig(OUT / "hinh_5_2_so_thich_ngan_han.png")
     plt.close(fig)
 
 
@@ -334,7 +334,6 @@ def fig_ablation_groups():
     cols = [(("nhóm người dùng", "tất cả"), "Tất cả"), (("nhóm người dùng", "lịch sử 0 tin"), "Lịch sử\n0 tin"),
             (("nhóm người dùng", "lịch sử 1-4"), "Lịch sử\n1–4 tin"),
             (("nhóm người dùng", "lịch sử >= 50"), "Lịch sử\n≥ 50 tin"),
-            (("thời gian", "giờ có đợt tin mới"), "Giờ có đợt\ntin mới"),
             (("tuổi tin được click", "<= 3 giờ"), "Tin\n≤ 3 giờ"), (("tuổi tin được click", "> 1 ngày"), "Tin\n> 1 ngày")]
     ref_m = {c: stat(ref, *c, "AUC")[0] for c, _ in cols}
     mat = np.array([[stat(data[k], *c, "AUC")[0] - ref_m[c] for c, _ in cols] for k, _ in rows])
@@ -364,32 +363,6 @@ def fig_ablation_groups():
     plt.close(fig)
 
 
-def fig_hourly(per_seed, ctx_hours):
-    hours = sorted(per_seed[0]["theo giờ"].keys())
-    auc = [stat(per_seed, "theo giờ", h, "AUC") for h in hours]
-    labels = [h.split()[0] for h in hours]
-    fresh = [ctx_hours[h] for h in hours]
-    fig, (a, b) = plt.subplots(2, 1, figsize=(8.4, 5.2), sharex=True, gridspec_kw={"height_ratios": [3, 2],
-                                                                                    "hspace": 0.12})
-    x = np.arange(len(hours))
-    churn = [i for i, f in enumerate(fresh) if f >= 5]
-    for ax_ in (a, b):
-        ax_.axvspan(min(churn) - 0.5, max(churn) + 0.5, color="#f2f2f2", zorder=0)
-    a.errorbar(x, [m for m, _ in auc], yerr=[s for _, s in auc], color=BLUE, lw=2, marker="o", ms=6, mec=SURFACE,
-               mew=1.5, capsize=3)
-    a.set_ylabel("AUC (phần báo cáo)")
-    a.text(np.mean(churn), a.get_ylim()[0] + 0.1, "giờ có đợt tin mới", ha="center", va="bottom", color=TEXT2,
-           fontsize=9)
-    a.grid(axis="x", visible=False)
-    b.bar(x, fresh, color=ORANGE, width=0.7)
-    b.set_ylabel("% click vào tin\n≤ 3 giờ tuổi")
-    b.set_xticks(x, labels)
-    b.set_xlabel("Giờ trong ngày 15/11/2019 (nửa sau dev)")
-    b.grid(axis="x", visible=False)
-    fig.savefig(OUT / "hinh_5_1_theo_gio.png")
-    plt.close(fig)
-
-
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     main3 = seeds("runs/aspects_main.json", "Hệ thống")
@@ -398,15 +371,8 @@ def main():
     fig_pipeline()
     line_by_history(main3, "nhóm người dùng", "AUC (phần báo cáo)", "hinh_4_1_auc_theo_lich_su.png",
                     lambda v: vn(v), (58, 77))
-    line_by_history(main3, "cổng η", "Cổng η trung bình", "hinh_5_2_cong_eta.png", lambda v: vn(v), (0.4, 1.0))
+    line_by_history(main3, "cổng η", "Cổng η trung bình", "hinh_5_1_cong_eta.png", lambda v: vn(v), (0.4, 1.0))
     fig_ablation_groups()
-    md = Path("runs/aspects_main.md").read_text(encoding="utf-8")
-    fresh = {}
-    for line in md.splitlines():
-        if line.startswith("| ") and " giờ |" in line[:12]:
-            parts = [p.strip() for p in line.strip("|").split("|")]
-            fresh[parts[0]] = float(parts[1])
-    fig_hourly(main3, fresh)
     fig_short_term()
     print("Đã ghi", sorted(p.name for p in OUT.glob("*.png")))
 

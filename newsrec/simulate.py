@@ -11,7 +11,8 @@ Mỗi lượt click trong log mô phỏng gắn với một người đọc cụ
     tỉ lệ chuyên mục con (70%) và chuyên mục (30%) của bài trong lịch sử của người đó so với trung bình mọi người, còn
     độ hấp dẫn là một hệ số log-normal riêng của từng bài (sinh từ news_id nên chạy lại vẫn ra cùng số).
 
-Mô hình xếp hạng KHÔNG dùng log này (không có vòng tròn mô hình tự chấm kết quả của chính nó).
+Demo đưa số lượt hiển thị và click của log này vào nhánh độ phổ biến của mô hình xếp hạng. Log được sinh mà không hỏi
+mô hình (không có vòng tròn mô hình tự chấm kết quả của chính nó), nhưng thứ tự gợi ý chịu ảnh hưởng của các giả định trên.
 """
 import hashlib
 
@@ -61,11 +62,16 @@ class Simulation:
         c_idx = np.array([cat_col.get(a["category"], -1) for a in articles], dtype=np.int64)
         s_idx = np.array([sub_col.get(a["subcategory"], -1) for a in articles], dtype=np.int64)
         avg_cat, avg_sub = readers_cat.mean(0), readers_sub.mean(0)
-        u_cat = np.where(c_idx >= 0, readers_cat[:, np.maximum(c_idx, 0)], 1.0)
-        u_sub = np.where(s_idx >= 0, readers_sub[:, np.maximum(s_idx, 0)], u_cat)
         mean_cat = np.where(c_idx >= 0, avg_cat[np.maximum(c_idx, 0)], 1.0)
         mean_sub = np.where(s_idx >= 0, avg_sub[np.maximum(s_idx, 0)], mean_cat)
-        lift = (0.7 * u_sub + 0.3 * u_cat) / (0.7 * mean_sub + 0.3 * mean_cat)   # [người, bài]
+        mean_mix = 0.7 * mean_sub + 0.3 * mean_cat
+
+        def lift(u, slate):
+            """Độ hợp của người u với các bài trong slate. Tính theo từng lượt hiển thị, không dựng ma trận
+            [người, bài]: kho vài chục nghìn bài thì ma trận đó nặng hàng trăm MB."""
+            u_cat = np.where(c_idx[slate] >= 0, readers_cat[u, np.maximum(c_idx[slate], 0)], 1.0)
+            u_sub = np.where(s_idx[slate] >= 0, readers_sub[u, np.maximum(s_idx[slate], 0)], u_cat)
+            return (0.7 * u_sub + 0.3 * u_cat) / mean_mix[slate]
 
         users, items, hours, clicks = [], [], [], []
         read = [set() for _ in range(n_users)]  # mỗi người bấm một bài tối đa một lần
@@ -81,7 +87,7 @@ class Simulation:
             size = min(SLATE, len(live))
             for u in active:
                 slate = live[rng.choice(len(live), size, replace=False, p=exposure)]
-                p = np.clip(BASE_CTR * lift[u, slate] * quality[slate] * np.exp(-age[slate] / 48), 0, 0.9)
+                p = np.clip(BASE_CTR * lift(u, slate) * quality[slate] * np.exp(-age[slate] / 48), 0, 0.9)
                 hit = rng.random(size) < p
                 for j in np.flatnonzero(hit):
                     if int(slate[j]) in read[u]:
